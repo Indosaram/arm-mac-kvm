@@ -1,3 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Quilt-style patch series for Linux ARM64 16 KiB KVM patches.
-# Populated in Wave 2 (Todos 5 and 6).
+# Target upstream commit: 013075f5de70b3c9e3d12bd3fd15e18faad91552 (linux-6.12.y)
+0001-kvm-arm64-apple-msr-traps.patch
+0002-kvm-arm64-apple-msr-trace.patch
+0003-kvm-arm64-vmapple-gicv3-align.patch
