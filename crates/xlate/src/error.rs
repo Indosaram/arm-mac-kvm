@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-/// Errors returned during ARM64 instruction rewriting or Mach-O translation.
+/// Errors returned during ARM64 instruction rewriting, Mach-O, `dyld_shared_cache`, or FIPS translation.
 #[derive(Debug)]
 pub enum XlateError {
     /// The input buffer does not contain a valid Mach-O or Fat/Universal header/structure.
@@ -35,6 +35,22 @@ pub enum XlateError {
         /// Whether pre-index writeback (`W=1`) was set.
         writeback: bool,
     },
+    /// No `corecrypto` FIPS `__TEXT_EXEC` integrity verification pattern matched the executable stream.
+    FipsPatternNotFound {
+        /// Profile name searched (e.g. `"macos-27.2.1"` or `"auto"`).
+        profile: String,
+        /// Total executable bytes scanned without finding a matching signature.
+        bytes_scanned: u64,
+    },
+    /// The input file does not contain a valid `dyld_shared_cache` header, mapping table, or subcache table.
+    MalformedDyldCache(String),
+    /// A declared `dyld_shared_cache` subcache file could not be found on disk.
+    SubcacheMissing {
+        /// Resolved filesystem path of the missing subcache.
+        path: String,
+    },
+    /// The requested translation or FIPS profile is not supported.
+    UnsupportedProfile(String),
     /// Underlying I/O error.
     Io(std::io::Error),
 }
@@ -63,6 +79,23 @@ impl fmt::Display for XlateError {
                 f,
                 "LDRAA/LDRAB 0x{insn:08x} offset {offset} (writeback={writeback}) cannot be encoded in a single ARMv8.2-A LDR/LDUR"
             ),
+            Self::FipsPatternNotFound {
+                profile,
+                bytes_scanned,
+            } => write!(
+                f,
+                "corecrypto FIPS integrity verification pattern not found for profile '{profile}' after scanning {bytes_scanned} executable bytes"
+            ),
+            Self::MalformedDyldCache(msg) => write!(f, "malformed dyld_shared_cache: {msg}"),
+            Self::SubcacheMissing { path } => {
+                write!(f, "missing dyld_shared_cache subcache file: {path}")
+            }
+            Self::UnsupportedProfile(profile) => {
+                write!(
+                    f,
+                    "unsupported xlate profile '{profile}' (expected 'macos-27.2.1' or 'auto')"
+                )
+            }
             Self::Io(err) => write!(f, "I/O error: {err}"),
         }
     }

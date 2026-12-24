@@ -8,13 +8,28 @@
 //! - [`macho`]: 64-bit thin and Fat/Universal Mach-O binary parsing, executable-section
 //!   rewriting, `CPU_SUBTYPE_ARM64E` -> `CPU_SUBTYPE_ARM64_ALL` downgrading, and
 //!   `LC_CODE_SIGNATURE` neutralization.
+//! - [`dyld`]: streaming `dyld_shared_cache` (`dyld_v1   arm64e`) parser, multi-subcache
+//!   discovery (`.01`, `.02`, `.symbols`), and bounded-memory translator.
+//! - [`fips`]: masked ARM64 instruction pattern matcher for `corecrypto` FIPS `__TEXT_EXEC`
+//!   integrity check neutralization.
 //! - [`error`]: structured [`XlateError`] diagnostics with zero panics on malformed input.
 
+pub mod dyld;
 pub mod error;
+pub mod fips;
 pub mod isa;
 pub mod macho;
 
+pub use dyld::{
+    DEFAULT_CHUNK_SIZE, DYLD_MAGIC_ARM64, DYLD_MAGIC_ARM64E, DyldCacheHeader, DyldMappingInfo,
+    DyldSubcacheEntry, DyldTranslateOptions, DyldTranslationReport, VM_PROT_EXECUTE,
+    is_dyld_shared_cache_magic, parse_dyld_header_from_file, translate_dyld_cache_file,
+};
 pub use error::XlateError;
+pub use fips::{
+    FipsPatchSite, FipsProfile, FipsSignature, INSN_MOV_W0_ZERO, apply_fips_bypass,
+    patch_fips_in_slice, signatures_for_profile,
+};
 pub use isa::{PacClass, RewriteResult, classify_pac, is_pac_instruction, rewrite_instruction};
 pub use macho::{TranslationStats, translate_macho_bytes, translate_macho_in_place};
 
