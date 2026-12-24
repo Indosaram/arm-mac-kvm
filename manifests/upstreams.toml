@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Pinned upstream repository manifest for arm-mac-kvm.
+# Every entry MUST pin a verified 40-character hexadecimal commit SHA (never a floating branch).
+
+schema_version = 1
+
+[upstream.linux]
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git"
+ref = "refs/heads/linux-6.12.y"
+commit = "013075f5de70b3c9e3d12bd3fd15e18faad91552"
+license = "GPL-2.0-only"
+boundary = "external-patch-build"
+role = "host-kernel"
+patch_dir = "patches/linux-kvm"
+notes = "Stable Linux 6.12 LTS ARM64 kernel built externally with CONFIG_ARM64_16K_PAGES=y and GPL-2.0-only patches."
+
+[upstream.qemu_vmapple]
+url = "https://github.com/steelbrain/qemu-reims-vgpu.git"
+ref = "refs/heads/master"
+commit = "e9fa1f66f0d47c74b6766e1b8b87ad7c2a9394d5"
+license = "GPL-2.0-only"
+boundary = "external-patch-and-subprocess"
+role = "host-vmm"
+patch_dir = "patches/qemu-vmapple"
+notes = "QEMU vmapple fork built externally with --disable-vulkan --disable-gtk --disable-sdl and invoked strictly as a subprocess."
+
+[upstream.ambrosia]
+url = "https://github.com/steelbrain/ambrosia.git"
+ref = "refs/heads/master"
+commit = "5b9d585d43e1d4994b1f448d16812374df630656"
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+boundary = "external-build-and-config-only"
+role = "guest-firmware"
+notes = "Headless boot firmware and bundle tool built externally; runner-cli emits configuration manifests only and never links or copies source."
+
+[upstream.reims_vgpu]
+url = "https://github.com/steelbrain/reims-vgpu.git"
+ref = "refs/heads/master"
+commit = "10aa4ec0c2a07796e112b852b6e0b176bf8fe979"
+license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
+boundary = "subprocess-only"
+role = "ipsw-restore-tool"
+notes = "Subprocess-only boundary for reims-restore; built externally and invoked strictly as an external process, with Vulkan/vGPU excluded in headless mode."
+
+[upstream.asahi_macos_kvm_ref]
+url = "https://github.com/steelbrain/experiment-macOS-arm64-on-asahi-linux-arm64.git"
+ref = "refs/heads/master"
+commit = "cb6aba8ccfb74a0f50b540c0ab78dddee365f2b2"
+license = "NOASSERTION"
+boundary = "reference-only"
+role = "reference-only"
+notes = "Upstream research repository without a root LICENSE file; consulted strictly as architectural reference with zero code copied."
