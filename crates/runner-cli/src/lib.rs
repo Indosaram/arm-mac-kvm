@@ -3,6 +3,8 @@
 //! Headless ARM64 macOS KVM runner CLI library.
 
 pub mod ambrosia;
+pub mod import;
+pub mod provision;
 pub mod timer;
 
 /// Returns the binary name for baseline workspace verification.
