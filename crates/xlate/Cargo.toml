@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "xlate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room arm64e PAC-to-ARMv8.2-A binary compatibility translator"

@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "host-doctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host prerequisite diagnostics for arm-mac-kvm"

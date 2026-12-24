@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "runner-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless ARM64 macOS KVM runner CLI"
+
+[[bin]]
+name = "arm-mac-kvm"
+path = "src/main.rs"

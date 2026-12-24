@@ -1,0 +1,14 @@
+# Build outputs
+target/
+out/
+
+# Apple proprietary artifacts and VM disk images (never commit)
+*.ipsw
+*.img
+*.qcow2
+*kernelcache*
+*dyld_shared_cache*
+aux.img
+
+# Local agent / workflow state
+.omo/
