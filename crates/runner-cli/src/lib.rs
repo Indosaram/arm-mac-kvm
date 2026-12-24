@@ -5,6 +5,7 @@
 pub mod ambrosia;
 pub mod import;
 pub mod provision;
+pub mod restore;
 pub mod timer;
 
 /// Returns the binary name for baseline workspace verification.
