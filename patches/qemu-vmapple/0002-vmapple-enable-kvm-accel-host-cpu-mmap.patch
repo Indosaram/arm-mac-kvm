@@ -1,0 +1,106 @@
+From: arm-mac-kvm contributors <dev@arm-mac-kvm.local>
+Subject: [PATCH 2/3] hw/vmapple: enable -accel kvm -cpu host memory map and GICv3 wiring
+SPDX-License-Identifier: GPL-2.0-only
+Upstream-Target: steelbrain/qemu-reims-vgpu @ e9fa1f66f0d47c74b6766e1b8b87ad7c2a9394d5
+
+Enable Linux ARM64 KVM (`-accel kvm -cpu host`) compatibility on the `vmapple`
+machine while preserving TCG fallback mode (`-accel tcg`):
+- Validate 16 KiB alignment of the `vmapple` RAM base (`0x7000_0000`) and ensure
+  the PCIe MMIO window (`[0x5000_0000, 0x6fff_0000)`) never overlaps KVM RAM
+  memslots.
+- Guard software GICv3 PPI/IRQ/FIQ GPIO wiring with `!kvm_irqchip_in_kernel()`
+  so in-kernel KVM GICv3 routing works cleanly alongside TCG/HVF.
+- Automatically fall back from default `host` CPU to `max` when running under
+  `-accel tcg` without an explicit `-cpu` override.
+
+---
+
+diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
+index d9f20ef..ee4a546 100644
+--- a/hw/vmapple/vmapple.c
++++ b/hw/vmapple/vmapple.c
+@@ -47,6 +47,8 @@
+ #include "qobject/qlist.h"
+ #include "standard-headers/linux/input.h"
+ #include "system/hvf.h"
++#include "system/kvm.h"
++#include "system/tcg.h"
+ #include "system/reset.h"
+ #include "system/runstate.h"
+ #include "system/system.h"
+@@ -293,19 +295,24 @@ static void create_gic(VMAppleMachineState *vms, MemoryRegion *mem)
+      * Wire the outputs from each CPU's generic timer and the GICv3
+      * maintenance interrupt signal to the appropriate GIC PPI inputs,
+      * and the GIC's IRQ/FIQ/VIRQ/VFIQ interrupt outputs to the CPU's inputs.
++     * Under KVM with an in-kernel GICv3 irqchip, the kernel routes timer PPIs
++     * and CPU IRQ/FIQ lines internally.
+      */
+-    for (i = 0; i < smp_cpus; i++) {
+-        DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
+-
+-        /* Map the virt timer to PPI 27 */
+-        qdev_connect_gpio_out(cpudev, GTIMER_VIRT,
+-                              qdev_get_gpio_in(vms->gic,
+-                                               arm_gic_ppi_index(i, 27)));
+-
+-        /* Map the GIC IRQ and FIQ lines to CPU */
+-        sysbus_connect_irq(gicbusdev, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+-        sysbus_connect_irq(gicbusdev, i + smp_cpus,
+-                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
++    if (!kvm_irqchip_in_kernel()) {
++        for (i = 0; i < smp_cpus; i++) {
++            DeviceState *cpudev = DEVICE(qemu_get_cpu(i));
++
++            /* Map the virt timer to PPI 27 */
++            qdev_connect_gpio_out(cpudev, GTIMER_VIRT,
++                                  qdev_get_gpio_in(vms->gic,
++                                                   arm_gic_ppi_index(i, 27)));
++
++            /* Map the GIC IRQ and FIQ lines to CPU */
++            sysbus_connect_irq(gicbusdev, i,
++                               qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
++            sysbus_connect_irq(gicbusdev, i + smp_cpus,
++                               qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
++        }
+     }
+ }
+ 
+@@ -420,9 +427,11 @@ static void create_pcie(VMAppleMachineState *vms)
+                                 &vms->ecam_alias);
+ 
+     /*
+-     * Map the MMIO window from [0x50000000-0x7fff0000] in PCI space into
+-     * system address space at [0x50000000-0x7fff0000].
++     * Map the PCIe MMIO window [0x50000000, 0x6fff0000) into system address
++     * space, keeping it strictly below the vmapple guest RAM base (0x70000000)
++     * so KVM memslots never overlap PCIe MMIO.
+      */
++    g_assert(base_mmio + size_mmio <= vms->memmap[VMAPPLE_MEM].base);
+     mmio_alias = g_new0(MemoryRegion, 1);
+     mmio_reg = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1);
+     memory_region_init_alias(mmio_alias, OBJECT(dev), "pcie-mmio",
+@@ -475,6 +484,24 @@ static void mach_vmapple_init(MachineState *machine)
+     vms->memmap = memmap;
+     machine->usb = true;
+ 
++    if (kvm_enabled()) {
++        /*
++         * Verify vmapple RAM base (0x7000_0000) is 16 KiB aligned for ARM64
++         * Linux 16K KVM memslot registration and does not overlap GIC/PCIe.
++         */
++        g_assert(QEMU_IS_ALIGNED(vms->memmap[VMAPPLE_MEM].base, 16 * KiB));
++        g_assert(vms->memmap[VMAPPLE_PCIE_MMIO].base +
++                 vms->memmap[VMAPPLE_PCIE_MMIO].size <=
++                 vms->memmap[VMAPPLE_MEM].base);
++    } else if (tcg_enabled() &&
++               strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("host")) == 0) {
++        /*
++         * Preserve TCG fallback mode when no explicit -cpu is supplied:
++         * "host" is valid under KVM/HVF, whereas TCG requires "max".
++         */
++        machine->cpu_type = ARM_CPU_TYPE_NAME("max");
++    }
++
+     possible_cpus = mc->possible_cpu_arch_ids(machine);
+     assert(possible_cpus->len == max_cpus);
+     for (n = 0; n < possible_cpus->len; n++) {

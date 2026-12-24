@@ -1,3 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Quilt-style patch series for headless QEMU vmapple patches.
-# Populated in Wave 2 (Todo 7).
+# Target: steelbrain/qemu-reims-vgpu @ e9fa1f66f0d47c74b6766e1b8b87ad7c2a9394d5
+0001-vmapple-decouple-reims-vgpu-vulkan-headless.patch
+0002-vmapple-enable-kvm-accel-host-cpu-mmap.patch
+0003-vmapple-optional-vhost-vsock-pci-probe.patch
