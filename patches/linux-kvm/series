@@ -4,3 +4,4 @@
 0001-kvm-arm64-apple-msr-traps.patch
 0002-kvm-arm64-apple-msr-trace.patch
 0003-kvm-arm64-vmapple-gicv3-align.patch
+0004-kvm-arm64-expose-host-cntfrq.patch

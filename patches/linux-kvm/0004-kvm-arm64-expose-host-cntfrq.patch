@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arm-mac-kvm maintainers <maintainers@arm-mac-kvm.local>
+Date: Thu, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH 4/4] KVM: arm64: expose host CNTFRQ_EL0 and trace Apple 24 MHz mismatch
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Base-commit: 013075f5de70b3c9e3d12bd3fd15e18faad91552
+
+Apple Silicon XNU guests nominally expect a 24 MHz architectural timer
+frequency (24000000 Hz), whereas commodity ARM64 Linux hosts run at
+25 MHz (Ampere Altra), 50 MHz (AWS Graviton / generic ARM64), 54 MHz
+(Raspberry Pi 5), or 1000 MHz (AmpereOne / ARMv8.6-A).
+
+Because ARMv8 EL2 provides no hardware rescaling of CNTVCT_EL0, KVM
+must not spoof a mismatched virtual CNTFRQ_EL0. Register an explicit
+SYS_CNTFRQ_EL0 sys_reg_desc entry in arch/arm64/kvm/sys_regs.c (in
+strict ascending Op0/Op1/CRn/CRm/Op2 order immediately before
+SYS_CNTPCT_EL0) that:
+
+- Consistently exposes the true host CNTFRQ_EL0 to guests and
+  KVM_GET_ONE_REG userspace callers;
+- Rejects KVM_SET_ONE_REG attempts to override CNTFRQ_EL0 with a value
+  differing from host CNTFRQ_EL0 (-EINVAL), and injects UNDEF on guest
+  writes to read-only CNTFRQ_EL0;
+- Logs any frequency mismatch against Apple's nominal 24000000 Hz (or
+  mismatched userspace/guest write attempts) via pr_info_ratelimited()
+  when kvm_arm_apple_msr_trace=1 is enabled.
+
+Actual guest wall-clock reconciliation is performed via Device Tree
+timebase-frequency / clock-frequency encoding and XNU rtclock
+calibration (see docs/timer-calibration.md).
+---
+diff --git a/arch/arm64/kvm/sys_regs.c b/arch/arm64/kvm/sys_regs.c
+index 438f69b..ca10730 100644
+--- a/arch/arm64/kvm/sys_regs.c
++++ b/arch/arm64/kvm/sys_regs.c
+@@ -1436,6 +1436,77 @@ static bool access_arch_timer(struct kvm_vcpu *vcpu,
+ 	return true;
+ }
+ 
++/*
++ * Apple Silicon XNU guests nominally expect a 24 MHz Generic Timer
++ * frequency (CNTFRQ_EL0 == 24000000 Hz), whereas commodity ARM64 servers
++ * expose 25 MHz, 50 MHz, 54 MHz, or 1000 MHz. ARMv8 EL2 does not provide
++ * hardware frequency rescaling for CNTVCT_EL0, so KVM must consistently
++ * expose the true host CNTFRQ_EL0 to vmapple guests and userspace while
++ * relying on Device Tree timebase-frequency and XNU rtclock calibration
++ * for wall-clock reconciliation.
++ */
++#define KVM_ARM_APPLE_NOMINAL_CNTFRQ_HZ	24000000ULL
++
++static void kvm_arm_trace_cntfrq_mismatch(u64 host_freq, u64 req_freq,
++					  const char *source)
++{
++	if (!kvm_arm_apple_msr_trace)
++		return;
++
++	if (req_freq && req_freq != host_freq) {
++		pr_info_ratelimited("kvm-arm64: CNTFRQ_EL0 %s requested %llu Hz != host %llu Hz "
++				    "(no EL2 CNTVCT_EL0 rescaling; exposing host CNTFRQ_EL0)\n",
++				    source, req_freq, host_freq);
++		return;
++	}
++
++	if (host_freq != KVM_ARM_APPLE_NOMINAL_CNTFRQ_HZ) {
++		pr_info_ratelimited("kvm-arm64: host CNTFRQ_EL0=%llu Hz differs from Apple nominal %llu Hz "
++				    "(%s; reconcile via DT timebase-frequency + XNU rtclock)\n",
++				    host_freq, KVM_ARM_APPLE_NOMINAL_CNTFRQ_HZ, source);
++	}
++}
++
++static bool access_cntfrq_el0(struct kvm_vcpu *vcpu,
++			      struct sys_reg_params *p,
++			      const struct sys_reg_desc *r)
++{
++	u64 host_freq = read_sysreg(cntfrq_el0);
++
++	if (p->is_write) {
++		kvm_arm_trace_cntfrq_mismatch(host_freq, p->regval, "guest-write");
++		return undef_access(vcpu, p, r);
++	}
++
++	kvm_arm_trace_cntfrq_mismatch(host_freq, 0, "guest-read");
++	p->regval = host_freq;
++	return true;
++}
++
++static int get_cntfrq_el0(struct kvm_vcpu *vcpu,
++			  const struct sys_reg_desc *rd, u64 *val)
++{
++	u64 host_freq = read_sysreg(cntfrq_el0);
++
++	kvm_arm_trace_cntfrq_mismatch(host_freq, 0, "get-user");
++	*val = host_freq;
++	return 0;
++}
++
++static int set_cntfrq_el0(struct kvm_vcpu *vcpu,
++			  const struct sys_reg_desc *rd, u64 val)
++{
++	u64 host_freq = read_sysreg(cntfrq_el0);
++
++	if (val != host_freq) {
++		kvm_arm_trace_cntfrq_mismatch(host_freq, val, "set-user");
++		return -EINVAL;
++	}
++
++	kvm_arm_trace_cntfrq_mismatch(host_freq, 0, "set-user");
++	return 0;
++}
++
+ static s64 kvm_arm64_ftr_safe_value(u32 id, const struct arm64_ftr_bits *ftrp,
+ 				    s64 new, s64 cur)
+ {
+@@ -2855,6 +2926,8 @@ static const struct sys_reg_desc sys_reg_descs[] = {
+ 	AMU_AMEVTYPER1_EL0(14),
+ 	AMU_AMEVTYPER1_EL0(15),
+ 
++	{ SYS_DESC(SYS_CNTFRQ_EL0), .access = access_cntfrq_el0,
++	  .get_user = get_cntfrq_el0, .set_user = set_cntfrq_el0 },
+ 	{ SYS_DESC(SYS_CNTPCT_EL0), access_arch_timer },
+ 	{ SYS_DESC(SYS_CNTPCTSS_EL0), access_arch_timer },
+ 	{ SYS_DESC(SYS_CNTP_TVAL_EL0), access_arch_timer },
