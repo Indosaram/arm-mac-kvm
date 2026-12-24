@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arm-mac-kvm maintainers <maintainers@arm-mac-kvm.local>
+Date: Thu, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH 3/3] KVM: arm64: vgic-v3: align redistributor base check for 16K vmapple KVM
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Base-commit: 013075f5de70b3c9e3d12bd3fd15e18faad91552
+
+When booting Apple vmapple guests under KVM on 16 KiB ARM64 Linux hosts,
+the vmapple GICv3 redistributor MMIO window can be aligned on a 16 KiB
+page boundary rather than strictly 64 KiB. Allow SZ_16K alignment in
+vgic_v3_check_base() when CONFIG_ARM64_16K_PAGES is enabled while
+preserving all overlap and address-space wraparound validations.
+---
+diff --git a/arch/arm64/kvm/vgic/vgic-v3.c b/arch/arm64/kvm/vgic/vgic-v3.c
+index 3d5e745..8da33fe 100644
+--- a/arch/arm64/kvm/vgic/vgic-v3.c
++++ b/arch/arm64/kvm/vgic/vgic-v3.c
+@@ -493,10 +493,23 @@ bool vgic_v3_rdist_overlap(struct kvm *kvm, gpa_t base, size_t size)
+  * Check for overlapping regions and for regions crossing the end of memory
+  * for base addresses which have already been set.
+  */
++/*
++ * On 16 KiB ARM64 hosts booting vmapple guests, allow 16 KiB redistributor
++ * base alignment while preserving overlap and end-of-address-space checks.
++ */
++static inline size_t vgic_v3_rdist_base_align(void)
++{
++	if (IS_ENABLED(CONFIG_ARM64_16K_PAGES))
++		return SZ_16K;
++
++	return SZ_64K;
++}
++
+ bool vgic_v3_check_base(struct kvm *kvm)
+ {
+ 	struct vgic_dist *d = &kvm->arch.vgic;
+ 	struct vgic_redist_region *rdreg;
++	size_t rdist_align = vgic_v3_rdist_base_align();
+ 
+ 	if (!IS_VGIC_ADDR_UNDEF(d->vgic_dist_base) &&
+ 	    d->vgic_dist_base + KVM_VGIC_V3_DIST_SIZE < d->vgic_dist_base)
+@@ -506,7 +519,7 @@ bool vgic_v3_check_base(struct kvm *kvm)
+ 		size_t sz = vgic_v3_rd_region_size(kvm, rdreg);
+ 
+ 		if (vgic_check_iorange(kvm, VGIC_ADDR_UNDEF,
+-				       rdreg->base, SZ_64K, sz))
++				       rdreg->base, rdist_align, sz))
+ 			return false;
+ 	}
+ 

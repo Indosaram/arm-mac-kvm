@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: arm-mac-kvm maintainers <maintainers@arm-mac-kvm.local>
+Date: Thu, 25 Dec 2026 00:00:00 +0000
+Subject: [PATCH 2/3] KVM: arm64: add kvm_arm_apple_msr_trace ESR_EL2 trap logger
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Base-commit: 013075f5de70b3c9e3d12bd3fd15e18faad91552
+
+Add module parameter kvm_arm_apple_msr_trace (default 0; enable via
+kvm_arm_apple_msr_trace=1) in arch/arm64/kvm/sys_regs.c. When enabled,
+any unhandled S3_* (Op0 == 3) ESR_EL2 system register trap logs its
+op0/op1/CRn/CRm/op2 encoding, access direction, guest PC, and Rt
+register via pr_info_ratelimited() for rapid bring-up on new ARM64 CPUs.
+---
+diff --git a/arch/arm64/kvm/sys_regs.c b/arch/arm64/kvm/sys_regs.c
+index 271b06d..438f69b 100644
+--- a/arch/arm64/kvm/sys_regs.c
++++ b/arch/arm64/kvm/sys_regs.c
+@@ -15,6 +15,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/kvm_host.h>
+ #include <linux/mm.h>
++#include <linux/moduleparam.h>
+ #include <linux/printk.h>
+ #include <linux/uaccess.h>
+ 
+@@ -44,6 +45,24 @@
+  * 64bit interface.
+  */
+ 
++static bool kvm_arm_apple_msr_trace;
++module_param(kvm_arm_apple_msr_trace, bool, 0644);
++MODULE_PARM_DESC(kvm_arm_apple_msr_trace,
++		 "Rate-limited logging of unhandled S3_* ESR_EL2 MSR traps (0=off, 1=on)");
++
++static void kvm_arm_trace_unhandled_apple_msr(struct kvm_vcpu *vcpu,
++					      const struct sys_reg_params *params,
++					      int rt)
++{
++	if (!kvm_arm_apple_msr_trace || params->Op0 != 3)
++		return;
++
++	pr_info_ratelimited("kvm-arm64: unhandled S3_%u_c%u_c%u_%u (%s) PC=0x%lx Rt=x%d\n",
++			    params->Op1, params->CRn, params->CRm, params->Op2,
++			    params->is_write ? "MSR" : "MRS",
++			    *vcpu_pc(vcpu), rt);
++}
++
+ static u64 sys_reg_to_index(const struct sys_reg_desc *reg);
+ static int set_id_reg(struct kvm_vcpu *vcpu, const struct sys_reg_desc *rd,
+ 		      u64 val);
+@@ -4172,6 +4191,8 @@ static bool emulate_sys_reg(struct kvm_vcpu *vcpu,
+ 		return true;
+ 	}
+ 
++	kvm_arm_trace_unhandled_apple_msr(vcpu, params,
++					  kvm_vcpu_sys_get_rt(vcpu));
+ 	print_sys_reg_msg(params,
+ 			  "Unsupported guest sys_reg access at: %lx [%08lx]\n",
+ 			  *vcpu_pc(vcpu), *vcpu_cpsr(vcpu));
