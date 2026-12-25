@@ -167,6 +167,7 @@ jobs:
             libglib2.0-dev \
             libpixman-1-dev \
             libslirp-dev \
+            libgnutls28-dev \
             libssl-dev \
             meson \
             ninja-build \

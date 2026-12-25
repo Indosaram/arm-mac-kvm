@@ -16,8 +16,8 @@ notes = "Stable Linux 6.12 LTS ARM64 kernel built externally with CONFIG_ARM64_1
 
 [upstream.qemu_vmapple]
 url = "https://github.com/steelbrain/qemu-reims-vgpu.git"
-ref = "refs/heads/master"
-commit = "e9fa1f66f0d47c74b6766e1b8b87ad7c2a9394d5"
+ref = "refs/heads/steelbrain/reims-vgpu-v11.2.0"
+commit = "87675cca0fe8412549617413752bdc7743b39375"
 license = "GPL-2.0-only"
 boundary = "external-patch-and-subprocess"
 role = "host-vmm"

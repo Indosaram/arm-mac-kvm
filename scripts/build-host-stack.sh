@@ -582,6 +582,7 @@ build_qemu() {
       --disable-spice \
       --disable-docs \
       --enable-slirp \
+      --enable-gnutls \
       --prefix="${out_abs}/qemu"
     if command -v ninja >/dev/null 2>&1 && [[ -f build/build.ninja ]]; then
       ninja -C build -j"$jobs" qemu-system-aarch64
