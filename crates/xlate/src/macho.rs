@@ -394,12 +394,12 @@ fn translate_thin_macho_64(slice: &mut [u8]) -> Result<TranslationStats, XlateEr
         }
         let aligned_len = sect_size - (sect_size % 4);
         let section_bytes = &mut slice[sect_off..sect_off + aligned_len];
-        for chunk in section_bytes.chunks_exact_mut(4) {
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in section_bytes.as_chunks_mut::<4>().0 {
+            let word = u32::from_le_bytes(*chunk);
             stats.instructions_scanned += 1;
             let res = rewrite_instruction(word)?;
             if let Some(class) = res.pac_class {
-                chunk.copy_from_slice(&res.rewritten.to_le_bytes());
+                *chunk = res.rewritten.to_le_bytes();
                 stats.record_rewrite(class);
             }
         }

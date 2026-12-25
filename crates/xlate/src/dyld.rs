@@ -665,17 +665,12 @@ fn stream_translate_single_cache(
 
             // Rewrite PAC instructions only on the newly read slice (overlap bytes were already rewritten).
             let mut pac_changed = false;
-            for word_bytes in buf[keep..keep + read_len].chunks_exact_mut(4) {
-                let word = u32::from_le_bytes([
-                    word_bytes[0],
-                    word_bytes[1],
-                    word_bytes[2],
-                    word_bytes[3],
-                ]);
+            for word_bytes in buf[keep..keep + read_len].as_chunks_mut::<4>().0 {
+                let word = u32::from_le_bytes(*word_bytes);
                 report.instructions_scanned += 1;
                 let res = rewrite_instruction(word)?;
                 if let Some(class) = res.pac_class {
-                    word_bytes.copy_from_slice(&res.rewritten.to_le_bytes());
+                    *word_bytes = res.rewritten.to_le_bytes();
                     report.record_rewrite(class);
                     pac_changed = true;
                 }
