@@ -3,6 +3,7 @@
 //! Headless ARM64 macOS KVM runner CLI library.
 
 pub mod ambrosia;
+pub mod control;
 pub mod import;
 pub mod lifecycle;
 pub mod provision;
