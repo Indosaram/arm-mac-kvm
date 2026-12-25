@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Tier A ARM64 Development CI & Host-Stack Build Gate (arm-mac-kvm)
+#
+# IMPORTANT (IS-5 — Tier A vs Tier B):
+#   GitHub-hosted `ubuntu-24.04-arm` runners do NOT expose `/dev/kvm`.
+#   Tier A verifies Rust formatting, lints, unit/integration tests, license &
+#   Apple-binary hygiene, patch series integrity, shellcheck, and dry-run
+#   harnesses, and ALWAYS reports `"tier": "A-gha-arm64-build-and-unit"` with
+#   `"kvm_verified": false`. Tier A NEVER claims KVM verification.
+#
+# IMPORTANT (D4=A — Ephemeral CI Artifacts Only):
+#   The `build-host-stack-arm64` job compiles native ARM64 Linux host-stack
+#   artifacts to offload heavy compilation from the developer's MacBook and
+#   uploads ONLY an ephemeral 7-day CI workflow artifact (`retention-days: 7`)
+#   for handoff to external Tier B 16K ARM64 Linux KVM hardware via:
+#     scripts/ci-tier-b-kvm-e2e.sh --from-gha-artifact <run-id>
+#   This workflow produces ZERO `.deb` packages and performs ZERO public GitHub
+#   Releases binary publishing.
+
+name: CI (Tier A ARM64 Dev & Host Stack)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_host_stack:
+        description: "Build native ARM64 Linux host-stack artifacts (ephemeral 7-day CI artifact)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  tier-a-checks:
+    name: Tier A Checks (ubuntu-24.04-arm, no KVM)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install shellcheck, jq, rustfmt, and clippy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck jq
+          rustup component add rustfmt clippy
+
+      - name: Gate 1 — cargo fmt check
+        run: cargo fmt --all -- --check
+
+      - name: Gate 2 — cargo clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Gate 3 — cargo test (--workspace)
+        run: cargo test --workspace
+
+      - name: Gate 4 — repository license, manifest, and Apple-binary hygiene
+        run: bash scripts/check-hygiene.sh
+
+      - name: Gate 5 — patchset integrity audit
+        run: bash scripts/test-patches.sh --all
+
+      - name: Gate 6 — shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh
+
+      - name: Gate 7 — build-host-stack.sh dry-run JSON validation
+        run: bash scripts/build-host-stack.sh --dry-run --component all | python3 -m json.tool > /dev/null
+
+      - name: Gate 8 — Tier B harness dry-run self-test
+        run: |
+          mkdir -p out
+          bash scripts/ci-tier-b-kvm-e2e.sh --dry-run-harness --out out/tier-b-dry-run.json
+
+      - name: Gate 9 — Negative gate check (TCG-only must exit 3)
+        run: |
+          mkdir -p out
+          set +e
+          bash scripts/ci-tier-b-kvm-e2e.sh --simulate-tcg-only --out out/tier-b-tcg-rejected.json
+          rc=$?
+          set -e
+          if [ "${rc}" -ne 3 ]; then
+            echo "ERROR: Expected ci-tier-b-kvm-e2e.sh --simulate-tcg-only to exit 3, got ${rc}" >&2
+            exit 1
+          fi
+          echo "OK: Negative TCG-only gate exited with expected code 3"
+
+      - name: Emit Tier A report JSON (IS-5 kvm_verified=false)
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+
+          report = {
+              "schema_version": 1,
+              "tier": "A-gha-arm64-build-and-unit",
+              "kvm_verified": False,
+              "runner": "ubuntu-24.04-arm",
+              "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "git_sha": os.environ.get("GITHUB_SHA", ""),
+              "git_ref": os.environ.get("GITHUB_REF", ""),
+              "verdict": "PASS",
+              "gates": {
+                  "cargo_fmt": "PASS",
+                  "cargo_clippy": "PASS",
+                  "cargo_test": "PASS",
+                  "check_hygiene": "PASS",
+                  "test_patches": "PASS",
+                  "shellcheck": "PASS",
+                  "build_host_stack_dry_run": "PASS",
+                  "tier_b_dry_run_harness": "PASS",
+                  "tier_b_negative_tcg_only_exit_3": "PASS",
+              },
+              "note": "Tier A runs on GitHub-hosted ubuntu-24.04-arm without /dev/kvm. KVM verification requires external Tier B 16 KiB ARM64 Linux KVM hardware.",
+          }
+          with open("out/tier-a-report.json", "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2)
+              fh.write("\n")
+          PY
+          python3 -m json.tool out/tier-a-report.json > /dev/null
+
+      - name: Upload Tier A report artifact (7-day ephemeral, D4=A)
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-mac-kvm-tier-a-report
+          path: out/tier-a-report.json
+          retention-days: 7
+
+  # GitHub-hosted `ubuntu-24.04-arm` runners do NOT expose `/dev/kvm`.
+  # This job builds native ARM64 Linux host-stack artifacts on GHA to offload
+  # heavy compilation from the developer's MacBook and hands them off to
+  # external Tier B 16K ARM64 Linux KVM hardware via:
+  #   scripts/ci-tier-b-kvm-e2e.sh --from-gha-artifact <run-id>
+  # Per D4=A, ONLY an ephemeral 7-day CI workflow artifact is uploaded
+  # (NO `.deb` packages and NO GitHub Releases binary publishing).
+  build-host-stack-arm64:
+    name: Build ARM64 Host Stack Artifact (ubuntu-24.04-arm, ephemeral 7d)
+    runs-on: ubuntu-24.04-arm
+    needs:
+      - tier-a-checks
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_host_stack != false)
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native ARM64 host-stack build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            bison \
+            build-essential \
+            curl \
+            flex \
+            git \
+            jq \
+            libelf-dev \
+            libglib2.0-dev \
+            libpixman-1-dev \
+            libssl-dev \
+            meson \
+            ninja-build \
+            pkg-config \
+            python3
+
+      - name: Build Rust workspace release binaries
+        run: |
+          cargo build --release --workspace
+          mkdir -p out/host-stack/bin
+          for bin in arm-mac-kvm arm-mac-xlate host-doctor; do
+            if [ -x "target/release/${bin}" ]; then
+              cp "target/release/${bin}" "out/host-stack/bin/${bin}"
+            fi
+          done
+
+      - name: Build native ARM64 host stack (no .deb, D4=A)
+        run: bash scripts/build-host-stack.sh --component all --out-dir out/host-stack
+
+      - name: Upload ephemeral ARM64 host-stack artifact (retention-days 7, D4=A)
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm-mac-kvm-host-stack-arm64
+          path: out/host-stack
+          retention-days: 7
