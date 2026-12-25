@@ -39,9 +39,9 @@ When `SHA256SUMS` is present in the source (or supplied via `--checksums <file>`
 - `arm-mac-kvm reset`: Stop and reset a VM instance back to its clean base/snapshot state.
 - `arm-mac-kvm gc [--prune]`: Inspect and reclaim stale VM overlays, logs, and orphaned state directories (`--prune` deletes eligible artifacts).
 
-## macOS 27.2 Base Image & Headless CI Provisioning
+## macOS 27.2+ / 27.3 Base Image & Headless CI Provisioning
 
-- `scripts/prepare-macos-base-from-tart.sh`: Converts a Tart Virtualization.framework VM directory (such as macOS 27.2 Golden Gate `ghcr.io/cirruslabs/macos-golden-gate-base:latest`) into `arm-mac-kvm import`-ready artifacts — automatically extracting the 64-bit hex ECID, stripping the 16 KiB Virtualization.framework NVRAM header into `aux.img`, and converting macOS 27.2 Apple Sparse Image (`ASIF`) disks to `RAW` via `diskutil image create from --format RAW`.
+- `scripts/prepare-macos-base-from-tart.sh`: Converts a Tart Virtualization.framework VM directory (such as macOS Golden Gate `ghcr.io/cirruslabs/macos-golden-gate-base:latest`, verified on `27.3` / `26C62`) into `arm-mac-kvm import`-ready artifacts — automatically extracting the 64-bit hex ECID, stripping the 16 KiB Virtualization.framework NVRAM header into `aux.img`, and converting Apple Sparse Image (`ASIF`) disks to `RAW` via `diskutil image create from --format RAW`.
 - `scripts/bake-ci-toolchains.sh`: Audits or installs headless macOS CI toolchains (`git`, `clang`, `rustc`/`cargo`, `zig`, `bun`) inside a running `arm-mac-kvm` VM over loopback SSH.
 
 ## Follow-Up Work: Optional GUI / Virtual Display (`reims-vgpu`)
@@ -51,7 +51,8 @@ When `SHA256SUMS` is present in the source (or supplied via `--checksums <file>`
 
 ## Verification Matrix & Known Boundaries
 
-- **16 KiB ARM64 Linux KVM (Verified)**: End-to-end headless boot verified on a 16 KiB-page ARM64 Linux KVM host (`-accel kvm -cpu host`) running macOS Sequoia 15.7.7 (`24G720`) with clean QEMU stderr (`qemu.stderr.log = 0 bytes`).
+- **16 KiB ARM64 Linux KVM — macOS 27.3 Golden Gate (Verified)**: End-to-end headless boot verified on a 16 KiB-page ARM64 Linux KVM host (`-accel kvm -cpu host`, Ambrosia `0.1.5`) running **macOS 27.3 (`26C62`, `Darwin 27.3.0 RELEASE_ARM64_VMAPPLE arm64`)** from `ghcr.io/cirruslabs/macos-golden-gate-base:latest` (ASIF → RAW): `up` (15ms CoW overlay), `wait-ready` (`SSH-2.0-OpenSSH_10.6`), `exec` exit-code parity (`0`, `1`, `42`), `sync` push/pull SHA-256 parity (64 KiB), `--port-forward` loopback HTTP `200`, `scripts/bake-ci-toolchains.sh --check-only`, clean logs (`qemu.stderr.log = 0 bytes`, `0` kernel panics), and graceful `destroy` + `gc --prune`.
+- **16 KiB ARM64 Linux KVM — macOS 15.7.7 Sequoia (Verified)**: End-to-end headless boot verified on a 16 KiB-page ARM64 Linux KVM host (`-accel kvm -cpu host`) running macOS Sequoia 15.7.7 (`24G720`) with clean QEMU stderr (`qemu.stderr.log = 0 bytes`).
 - **`arm-mac-xlate` & Non-PAC Bare-Metal Boundary**: `arm-mac-xlate` is verified on real macOS 15.7.7 `arm64e` binaries (`/bin/ls`, `/usr/bin/true`). Full bare-metal non-PAC ARM64 (`ID_AA64ISAR1_EL1.API/APA == 0`) guest boot remains `hardware-blocked` pending access to physical non-PAC ARM64 server hardware.
 - **IPSW Provisioning Boundary**: `arm-mac-kvm restore` is verified against a synthetic IPSW contract; real Apple `.ipsw` images and the external `reims-restore` binary are user-supplied and never bundled with this repository.
 
