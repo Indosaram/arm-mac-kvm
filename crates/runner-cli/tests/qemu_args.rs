@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use runner_cli::qemu::{
-    Accel, DEFAULT_VSOCK_GUEST_CID, LOOPBACK_IPV4, QemuArgError, QemuLaunchConfig, build_qemu_args,
+    Accel, DEFAULT_VSOCK_GUEST_CID, DiskCache, DiskDiscard, LOOPBACK_IPV4, PortForward,
+    QemuArgError, QemuLaunchConfig, build_qemu_args,
 };
 
 fn sample_config(accel: Accel, probe_vsock: bool) -> QemuLaunchConfig {
@@ -20,6 +21,9 @@ fn sample_config(accel: Accel, probe_vsock: bool) -> QemuLaunchConfig {
         accel,
         ssh_bind_host: LOOPBACK_IPV4.to_string(),
         ssh_port: 2222,
+        port_forwards: Vec::new(),
+        disk_discard: DiskDiscard::Unmap,
+        disk_cache: DiskCache::Writeback,
         ecid: Some("0x0123456789abcdef".to_string()),
         probe_vsock,
         vsock_guest_cid: DEFAULT_VSOCK_GUEST_CID,
@@ -96,7 +100,7 @@ fn qemu_args_headless_kvm_invariants() {
     assert!(has_flag_pair(
         &args,
         "-drive",
-        "file=/tmp/arm-mac-kvm/instances/ci-macos-01/overlay.qcow2,if=none,id=root,format=qcow2,file.locking=off"
+        "file=/tmp/arm-mac-kvm/instances/ci-macos-01/overlay.qcow2,if=none,id=root,format=qcow2,discard=unmap,cache=writeback,file.locking=off"
     ));
     assert!(has_flag_pair(
         &args,
@@ -219,4 +223,94 @@ fn qemu_args_validation_rejects_invalid_inputs_and_non_loopback() {
             ..
         })
     ));
+}
+
+#[test]
+fn qemu_args_virtio_blk_discard_and_cache_tuning() {
+    let mut cfg = sample_config(Accel::Kvm, false);
+    cfg.disk_discard = DiskDiscard::from_cli_str("ignore").expect("valid discard");
+    cfg.disk_cache = DiskCache::from_cli_str("none").expect("valid cache");
+    let args = build_qemu_args(&cfg).expect("valid tuned config must build");
+    assert!(has_flag_pair(
+        &args,
+        "-drive",
+        "file=/tmp/arm-mac-kvm/instances/ci-macos-01/overlay.qcow2,if=none,id=root,format=qcow2,discard=ignore,cache=none,file.locking=off"
+    ));
+
+    cfg.disk_discard = DiskDiscard::from_cli_str("unmap").expect("valid discard");
+    cfg.disk_cache = DiskCache::from_cli_str("unsafe").expect("valid cache");
+    let args_unsafe = build_qemu_args(&cfg).expect("unsafe cache config must build");
+    assert!(has_flag_pair(
+        &args_unsafe,
+        "-drive",
+        "file=/tmp/arm-mac-kvm/instances/ci-macos-01/overlay.qcow2,if=none,id=root,format=qcow2,discard=unmap,cache=unsafe,file.locking=off"
+    ));
+
+    assert!(matches!(
+        DiskDiscard::from_cli_str("bogus"),
+        Err(QemuArgError::InvalidDiskDiscard(_))
+    ));
+    assert!(matches!(
+        DiskCache::from_cli_str("directsync"),
+        Err(QemuArgError::InvalidDiskCache(_))
+    ));
+}
+
+#[test]
+fn qemu_args_loopback_multi_port_forward_and_validation() {
+    let mut cfg = sample_config(Accel::Kvm, false);
+    cfg.port_forwards = vec![
+        PortForward::from_cli_str("8080:8080").expect("valid 8080:8080"),
+        PortForward::from_cli_str("3000:3001").expect("valid 3000:3001"),
+    ];
+    let args = build_qemu_args(&cfg).expect("valid multi-port forward config must build");
+    assert!(has_flag_pair(
+        &args,
+        "-netdev",
+        "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:3000-:3001"
+    ));
+    assert!(!args.join(" ").contains("0.0.0.0"));
+
+    // Reject port 0.
+    assert!(matches!(
+        PortForward::from_cli_str("0:8080"),
+        Err(QemuArgError::InvalidPortForward(_))
+    ));
+    assert!(matches!(
+        PortForward::from_cli_str("8080:0"),
+        Err(QemuArgError::InvalidPortForward(_))
+    ));
+    assert!(matches!(
+        PortForward::from_cli_str("8080"),
+        Err(QemuArgError::InvalidPortForward(_))
+    ));
+
+    // Reject duplicate host port.
+    let mut dup = sample_config(Accel::Kvm, false);
+    dup.port_forwards = vec![
+        PortForward {
+            host_port: 8080,
+            guest_port: 8080,
+        },
+        PortForward {
+            host_port: 8080,
+            guest_port: 9090,
+        },
+    ];
+    assert_eq!(
+        build_qemu_args(&dup),
+        Err(QemuArgError::DuplicateHostPort(8080))
+    );
+
+    // Reject collision with --ssh-port.
+    let mut ssh_col = sample_config(Accel::Kvm, false);
+    ssh_col.ssh_port = 2222;
+    ssh_col.port_forwards = vec![PortForward {
+        host_port: 2222,
+        guest_port: 8080,
+    }];
+    assert_eq!(
+        build_qemu_args(&ssh_col),
+        Err(QemuArgError::PortForwardSshCollision(2222))
+    );
 }

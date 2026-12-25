@@ -506,3 +506,200 @@ fn test_plan_qemu_launch_args_and_host_stack_bios_resolution() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_gc_cleans_stale_pid_and_qmp_socket_and_prunes_readonly_dirs() {
+    use runner_cli::lifecycle::{
+        GcRequest, format_gc_json, format_gc_table, gc_instances, list_instances,
+    };
+
+    let root = unique_temp_dir("gc-stale");
+    let state_dir = root.join("state");
+    let dead_dir = state_dir.join("instances").join("dead-vm");
+    fs::create_dir_all(&dead_dir).expect("create dead instance dir");
+
+    // PID 99999999 is not alive; include stale qemu.pid, leftover qmp.sock, and a 0444 file.
+    fs::write(dead_dir.join("qemu.pid"), "99999999\n").expect("write stale pid");
+    fs::write(dead_dir.join("qmp.sock"), "stale-sock").expect("write stale qmp.sock");
+    let ro_file = dead_dir.join("readonly.artifact");
+    fs::write(&ro_file, b"locked").expect("write ro file");
+    fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+    fs::write(
+        dead_dir.join("instance.json"),
+        format!(
+            "{{\n  \"name\": \"dead-vm\",\n  \"base_image\": \"base-1\",\n  \"state\": \"ready\",\n  \"state_history\": [\"creating\", \"booting\", \"ready\"],\n  \"pid\": 99999999,\n  \"ssh_host\": \"127.0.0.1\",\n  \"ssh_port\": 2222,\n  \"port_forwards\": [],\n  \"accel\": \"kvm\",\n  \"cpus\": 4,\n  \"mem_gb\": 8,\n  \"console_log\": \"{}\",\n  \"qmp_socket\": \"{}\"\n}}\n",
+            dead_dir.join("console.log").display(),
+            dead_dir.join("qmp.sock").display(),
+        ),
+    )
+    .expect("write dead instance.json");
+
+    // 1. Default `gc` (without --prune): removes stale qemu.pid + qmp.sock and marks state=stopped.
+    let report = gc_instances(&GcRequest::new(state_dir.clone(), false)).expect("gc must succeed");
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.alive, 0);
+    assert_eq!(report.cleaned.len(), 1);
+    let entry = &report.cleaned[0];
+    assert_eq!(entry.name, "dead-vm");
+    assert_eq!(entry.stale_pid, Some(99999999));
+    assert!(entry.removed_pid_file);
+    assert!(entry.removed_qmp_socket);
+    assert!(entry.state_updated);
+    assert!(!entry.pruned);
+    assert!(!dead_dir.join("qemu.pid").exists());
+    assert!(!dead_dir.join("qmp.sock").exists());
+    assert!(dead_dir.is_dir());
+
+    let table = format_gc_table(&report);
+    assert!(table.contains("dead-vm"));
+    let json = format_gc_json(&report);
+    assert!(json.contains("\"removed_qmp_socket\": true"));
+
+    let statuses = list_instances(&state_dir).expect("list_instances");
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].state, InstanceState::Stopped);
+    assert_eq!(statuses[0].pid, None);
+
+    // 2. `gc --prune`: removes dead instance dir cleanly even with 0444 files inside.
+    let prune_report =
+        gc_instances(&GcRequest::new(state_dir.clone(), true)).expect("gc --prune must succeed");
+    assert_eq!(prune_report.cleaned.len(), 1);
+    assert!(prune_report.cleaned[0].pruned);
+    assert!(!dead_dir.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_destroy_hardened_with_readonly_files_and_stale_socket() {
+    let root = unique_temp_dir("destroy-hardened");
+    let state_dir = root.join("state");
+    let inst_dir = state_dir.join("instances").join("exited-vm");
+    fs::create_dir_all(&inst_dir).expect("create inst dir");
+    fs::write(inst_dir.join("qemu.pid"), "99999998\n").expect("write stale pid");
+    fs::write(inst_dir.join("qmp.sock"), "stale").expect("write stale sock");
+    let ro = inst_dir.join("locked.bin");
+    fs::write(&ro, b"readonly").expect("write ro");
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).expect("chmod 0444");
+
+    let res = destroy_instance(&DestroyRequest::new("exited-vm", state_dir, false))
+        .expect("hardened destroy must remove dir with 0444 files and stale pid/sock");
+    assert!(res.instance_dir_removed);
+    assert!(!inst_dir.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_reset_recreates_clean_overlay_and_aux_for_stopped_instance() {
+    use runner_cli::lifecycle::{ResetRequest, reset_instance};
+
+    let root = unique_temp_dir("reset-vm");
+    let state_dir = root.join("state");
+    let (base_disk, base_aux, base_meta) =
+        create_readonly_base_image(&state_dir, "macos-27.2.1-base");
+
+    let inst_dir = state_dir.join("instances").join("ci-reset-01");
+    fs::create_dir_all(&inst_dir).expect("create inst dir");
+    let overlay_path = inst_dir.join("overlay.qcow2");
+    let aux_path = inst_dir.join("aux.img");
+    fs::write(&overlay_path, b"DIRTY_OVERLAY_DATA").expect("write dirty overlay");
+    fs::write(&aux_path, b"DIRTY_AUX_DATA").expect("write dirty aux");
+    fs::write(inst_dir.join("qmp.sock"), b"stale").expect("write stale qmp");
+    fs::write(
+        inst_dir.join("instance.json"),
+        format!(
+            "{{\n  \"name\": \"ci-reset-01\",\n  \"base_image\": \"macos-27.2.1-base\",\n  \"state\": \"stopped\",\n  \"state_history\": [\"creating\", \"stopped\"],\n  \"pid\": null,\n  \"ssh_host\": \"127.0.0.1\",\n  \"ssh_port\": 2222,\n  \"port_forwards\": [],\n  \"accel\": \"kvm\",\n  \"cpus\": 4,\n  \"mem_gb\": 8,\n  \"console_log\": \"{}\",\n  \"qmp_socket\": \"{}\"\n}}\n",
+            inst_dir.join("console.log").display(),
+            inst_dir.join("qmp.sock").display(),
+        ),
+    )
+    .expect("write instance.json");
+
+    // Mock qemu-img that records the backing file path into the recreated overlay.
+    let mock_qemu_img = root.join("mock-qemu-img.sh");
+    fs::write(
+        &mock_qemu_img,
+        "#!/bin/sh\n# args: create -f qcow2 -b <base> -F <fmt> <overlay>\nprintf 'FRESH_OVERLAY:%s' \"$5\" > \"$8\"\n",
+    )
+    .expect("write mock qemu-img");
+    fs::set_permissions(&mock_qemu_img, fs::Permissions::from_mode(0o755))
+        .expect("chmod mock qemu-img");
+
+    let req = ResetRequest {
+        name: "ci-reset-01".to_string(),
+        state_dir: state_dir.clone(),
+        qemu_img_bin: mock_qemu_img,
+    };
+    let res = reset_instance(&req).expect("reset_instance must succeed on stopped VM");
+    assert_eq!(res.name, "ci-reset-01");
+    assert_eq!(res.base_image, "macos-27.2.1-base");
+    assert!(!inst_dir.join("qmp.sock").exists());
+
+    let new_overlay = fs::read_to_string(&overlay_path).expect("read new overlay");
+    assert!(
+        new_overlay.starts_with("FRESH_OVERLAY:")
+            && new_overlay.contains(&base_disk.to_string_lossy().to_string()),
+        "expected fresh 1-level overlay backed by base disk, got: {new_overlay}"
+    );
+    let new_aux = fs::read(&aux_path).expect("read restored aux.img");
+    let orig_aux = fs::read(&base_aux).expect("read base aux.img");
+    assert_eq!(
+        new_aux, orig_aux,
+        "aux.img must be restored cleanly from base"
+    );
+
+    // Verify reset refuses a running instance (use current test process PID as a live PID).
+    fs::write(
+        inst_dir.join("qemu.pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .expect("write live pid");
+    let err = reset_instance(&req).expect_err("reset must refuse a running instance");
+    assert!(matches!(err, LifecycleError::InstanceRunning { .. }));
+
+    for p in [&base_disk, &base_aux, &base_meta] {
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_plan_qemu_launch_args_with_port_forwards_and_disk_tuning() {
+    use runner_cli::qemu::{DiskCache, DiskDiscard, PortForward};
+
+    let root = unique_temp_dir("dry-run-pf");
+    let state_dir = root.join("state");
+    let (base_disk, base_aux, base_meta) =
+        create_readonly_base_image(&state_dir, "macos-27.2.1-base");
+
+    let mut req = UpRequest::new("macos-27.2.1-base", "pf-vm", state_dir.clone());
+    req.ssh_port = Some(2222);
+    req.port_forwards = vec![
+        PortForward {
+            host_port: 8080,
+            guest_port: 8080,
+        },
+        PortForward {
+            host_port: 3000,
+            guest_port: 3000,
+        },
+    ];
+    req.disk_discard = DiskDiscard::Ignore;
+    req.disk_cache = DiskCache::None;
+
+    let args = plan_qemu_launch_args(&req).expect("plan with port_forwards must succeed");
+    assert!(args.windows(2).any(|w| {
+        w[0] == "-netdev"
+            && w[1]
+                == "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8080-:8080,hostfwd=tcp:127.0.0.1:3000-:3000"
+    }));
+    assert!(args.windows(2).any(|w| {
+        w[0] == "-drive" && w[1].contains("id=root,format=qcow2,discard=ignore,cache=none")
+    }));
+
+    for p in [&base_disk, &base_aux, &base_meta] {
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+    }
+    let _ = fs::remove_dir_all(&root);
+}

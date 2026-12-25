@@ -13,9 +13,13 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process;
+use std::process::{self, Command, Stdio};
 
 use crate::provision::{ProvisionError, load_ssh_pubkey_from_file};
+use crate::qemu::DEFAULT_QEMU_IMG_BIN;
+
+/// Maximum allowed QCOW2 backing chain depth on `import` unless `--allow-deep-backing` is passed.
+pub const MAX_QCOW2_BACKING_CHAIN_DEPTH: usize = 1;
 
 /// Exit code returned when an untranslated sealed APFS/SSV image is rejected on
 /// a host requiring `arm64e` binary translation (`xlate`).
@@ -193,6 +197,15 @@ pub enum ImportError {
     },
     /// Target base image name already exists in the state directory.
     ImageAlreadyExists(PathBuf),
+    /// QCOW2 disk image has a backing chain deeper than the allowed 1-level overlay limit.
+    DeepBackingChain {
+        /// Path to the inspected QCOW2 disk image.
+        path: PathBuf,
+        /// Observed backing chain depth (`> max_depth`).
+        depth: usize,
+        /// Maximum permitted backing chain depth (`1`).
+        max_depth: usize,
+    },
     /// Filesystem I/O error during validation or atomic staging.
     Io {
         /// Operation description.
@@ -252,6 +265,15 @@ impl fmt::Display for ImportError {
             Self::ImageAlreadyExists(path) => {
                 write!(f, "base image already exists at '{}'", path.display())
             }
+            Self::DeepBackingChain {
+                path,
+                depth,
+                max_depth,
+            } => write!(
+                f,
+                "refusing QCOW2 image '{}' with backing chain depth {depth} (max {max_depth}; flatten with `qemu-img convert` or pass --allow-deep-backing)",
+                path.display()
+            ),
             Self::Io { context, source } => write!(f, "I/O error during {context}: {source}"),
         }
     }
@@ -286,6 +308,10 @@ pub struct ImportRequest {
     pub host_xlate_policy: HostXlatePolicy,
     /// Root state directory (base images are stored under `<state_dir>/images/<name>/`).
     pub state_dir: PathBuf,
+    /// When `true`, allows importing QCOW2 images whose backing chain depth exceeds 1.
+    pub allow_deep_backing: bool,
+    /// Optional `qemu-img` binary override used for QCOW2 backing-chain inspection.
+    pub qemu_img_bin: Option<PathBuf>,
 }
 
 /// Deterministic base image manifest written to `<state_dir>/images/<name>/metadata.json`.
@@ -480,6 +506,83 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(total)
 }
 
+/// Parses the QCOW2 backing chain depth from `qemu-img info --output=json [--backing-chain]` output.
+///
+/// - For a JSON array (`--backing-chain`), counts the top-level image objects and returns
+///   `count.saturating_sub(1)` (1 standalone image => depth `0`, 2 images => depth `1`,
+///   3 images => depth `2`, etc.).
+/// - For a single JSON object (without `--backing-chain`), returns `1` if `"backing-filename"`
+///   is present and `0` otherwise.
+#[must_use]
+pub fn parse_qcow2_backing_chain_depth(json: &str) -> Option<usize> {
+    let trimmed = json.trim();
+    if trimmed.starts_with('[') {
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut brace_depth: usize = 0;
+        let mut top_level_objects: usize = 0;
+
+        for ch in trimmed.chars() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => {
+                    if brace_depth == 0 {
+                        top_level_objects += 1;
+                    }
+                    brace_depth += 1;
+                }
+                '}' => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+
+        if top_level_objects == 0 {
+            return None;
+        }
+        return Some(top_level_objects.saturating_sub(1));
+    }
+
+    if trimmed.starts_with('{') {
+        return Some(usize::from(trimmed.contains("\"backing-filename\"")));
+    }
+
+    None
+}
+
+/// Inspects a QCOW2 image's backing chain depth using `qemu-img info --output=json --backing-chain`.
+///
+/// Returns `None` if `qemu-img` is unavailable or fails to parse the image (allowing synthetic
+/// unit-test headers and minimal environments without `qemu-img` to proceed gracefully).
+#[must_use]
+pub fn inspect_qcow2_backing_chain_depth(qemu_img_bin: &Path, disk_path: &Path) -> Option<usize> {
+    let output = Command::new(qemu_img_bin)
+        .args(["info", "--output=json", "--backing-chain"])
+        .arg(disk_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_qcow2_backing_chain_depth(&stdout)
+}
+
 /// Imports a Mac `Virtualization.framework` disk + `aux.img` into the local base image store.
 ///
 /// Enforces the SSV/APFS boundary: if `req.xlate_status == XlateStatus::Untranslated`
@@ -508,6 +611,23 @@ pub fn import_image(req: &ImportRequest) -> Result<ImportResult, ImportError> {
     let name = validate_image_name(&req.name)?;
     let ecid = validate_ecid(&req.ecid)?;
     let disk_format = detect_disk_format(&req.disk_path)?;
+
+    // 2b. Enforce clean 1-level QCOW2 overlay depth unless explicitly overridden.
+    if disk_format == DiskFormat::Qcow2 && !req.allow_deep_backing {
+        let qemu_img_bin = req
+            .qemu_img_bin
+            .as_deref()
+            .unwrap_or_else(|| Path::new(DEFAULT_QEMU_IMG_BIN));
+        if let Some(depth) = inspect_qcow2_backing_chain_depth(qemu_img_bin, &req.disk_path)
+            && depth > MAX_QCOW2_BACKING_CHAIN_DEPTH
+        {
+            return Err(ImportError::DeepBackingChain {
+                path: req.disk_path.clone(),
+                depth,
+                max_depth: MAX_QCOW2_BACKING_CHAIN_DEPTH,
+            });
+        }
+    }
 
     let aux_meta =
         fs::metadata(&req.aux_path).map_err(|_| ImportError::MissingAux(req.aux_path.clone()))?;

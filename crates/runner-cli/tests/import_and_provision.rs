@@ -191,6 +191,8 @@ mod import_and_provision {
             xlate_status: XlateStatus::PreTranslated,
             host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
             state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: None,
         };
 
         let imported =
@@ -257,6 +259,8 @@ mod import_and_provision {
             xlate_status: XlateStatus::Untranslated,
             host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
             state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: None,
         };
 
         let err = import_image(&req).expect_err("untranslated image on non-PAC host must fail");
@@ -390,6 +394,8 @@ mod import_and_provision {
             xlate_status: XlateStatus::PreTranslated,
             host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
             state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: None,
         };
 
         let err = import_image(&req).expect_err("private key as --ssh-pubkey must be rejected");
@@ -421,6 +427,8 @@ mod import_and_provision {
             xlate_status: XlateStatus::PreTranslated,
             host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
             state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: None,
         };
 
         let err = import_image(&req).expect_err("garbage disk header must be rejected");
@@ -443,6 +451,8 @@ mod import_and_provision {
             xlate_status: XlateStatus::PreTranslated,
             host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
             state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: None,
         };
         assert!(matches!(
             import_image(&req_v99),
@@ -467,6 +477,8 @@ mod import_and_provision {
             xlate_status: XlateStatus::Untranslated,
             host_xlate_policy: HostXlatePolicy::AppleSiliconNative,
             state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: None,
         };
 
         let imported = import_image(&req)
@@ -475,5 +487,88 @@ mod import_and_provision {
         assert_eq!(imported.metadata.xlate_status, XlateStatus::Untranslated);
         assert!(!imported.metadata.ssv_bypass);
         assert!(!imported.metadata.ssh_provisioned);
+    }
+
+    #[test]
+    fn test_import_rejects_deep_qcow2_backing_chain_unless_allowed() {
+        use runner_cli::import::parse_qcow2_backing_chain_depth;
+
+        // Direct JSON parser unit checks
+        assert_eq!(
+            parse_qcow2_backing_chain_depth(r#"[{"filename":"base.qcow2"}]"#),
+            Some(0)
+        );
+        assert_eq!(
+            parse_qcow2_backing_chain_depth(
+                r#"[{"filename":"l1.qcow2","backing-filename":"base.qcow2"},{"filename":"base.qcow2"}]"#
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            parse_qcow2_backing_chain_depth(
+                r#"[{"filename":"l2.qcow2"},{"filename":"l1.qcow2"},{"filename":"base.qcow2"}]"#
+            ),
+            Some(2)
+        );
+
+        let tmp = TempDirGuard::new("deep-backing");
+        let src_disk = tmp.path().join("deep.qcow2");
+        let src_aux = tmp.path().join("aux-source.bin");
+        write_synthetic_qcow2(&src_disk);
+        write_synthetic_aux(&src_aux);
+
+        // Mock qemu-img reporting a 2-level backing chain (3 objects in array).
+        let mock_qemu_img = tmp.path().join("mock-qemu-img.sh");
+        fs::write(
+            &mock_qemu_img,
+            "#!/bin/sh\necho '[{\"filename\":\"l2.qcow2\"},{\"filename\":\"l1.qcow2\"},{\"filename\":\"base.qcow2\"}]'\n",
+        )
+        .expect("write mock qemu-img");
+        fs::set_permissions(&mock_qemu_img, fs::Permissions::from_mode(0o755))
+            .expect("chmod mock qemu-img");
+
+        let req_reject = ImportRequest {
+            disk_path: src_disk.clone(),
+            aux_path: src_aux.clone(),
+            ecid: PLACEHOLDER_ECID.to_string(),
+            name: "deep-rejected".to_string(),
+            ssh_pubkey_path: None,
+            xlate_status: XlateStatus::PreTranslated,
+            host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
+            state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: false,
+            qemu_img_bin: Some(mock_qemu_img.clone()),
+        };
+
+        let err =
+            import_image(&req_reject).expect_err("backing depth 2 must be rejected by default");
+        assert!(
+            matches!(
+                err,
+                ImportError::DeepBackingChain {
+                    depth: 2,
+                    max_depth: 1,
+                    ..
+                }
+            ),
+            "expected DeepBackingChain(depth=2, max_depth=1), got {err:?}"
+        );
+
+        // With allow_deep_backing = true, import succeeds.
+        let req_allow = ImportRequest {
+            disk_path: src_disk,
+            aux_path: src_aux,
+            ecid: PLACEHOLDER_ECID.to_string(),
+            name: "deep-allowed".to_string(),
+            ssh_pubkey_path: None,
+            xlate_status: XlateStatus::PreTranslated,
+            host_xlate_policy: HostXlatePolicy::Arm64XlateRequired,
+            state_dir: tmp.path().to_path_buf(),
+            allow_deep_backing: true,
+            qemu_img_bin: Some(mock_qemu_img),
+        };
+        let imported =
+            import_image(&req_allow).expect("import must succeed when allow_deep_backing=true");
+        assert_eq!(imported.metadata.name, "deep-allowed");
     }
 }

@@ -331,6 +331,7 @@ mod control_plane {
             vm: "ready-vm".to_string(),
             state_dir: state_dir.clone(),
             timeout: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(50),
         };
         let report = wait_ready(&req).expect("wait_ready should succeed on SSH-2.0 banner");
@@ -380,6 +381,7 @@ mod control_plane {
             vm: "panic-vm".to_string(),
             state_dir: state_dir.clone(),
             timeout: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(100),
         };
         let err = wait_ready(&req).expect_err("wait_ready must fail immediately on panic(cpu");
@@ -423,6 +425,7 @@ mod control_plane {
             vm: "debugger-vm".to_string(),
             state_dir: state_dir.clone(),
             timeout: Duration::from_secs(30),
+            probe_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(100),
         };
         let err2 =
@@ -538,6 +541,7 @@ mod control_plane {
             vm: "slow-vm".to_string(),
             state_dir: state_dir.clone(),
             timeout: Duration::from_millis(200),
+            probe_timeout: Duration::from_secs(5),
             poll_interval: Duration::from_millis(50),
         };
         let err = wait_ready(&req).expect_err("wait_ready should time out on closed port");
@@ -570,6 +574,166 @@ mod control_plane {
             matches!(err, ControlError::NonLoopbackSshHost { .. }),
             "expected NonLoopbackSshHost, got {err:?}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_wait_ready_succeeds_when_sshd_banner_delayed_under_heavy_load() {
+        let root = unique_temp_dir("wait-ready-slow-sshd");
+        let state_dir = root.join("state");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+
+        // Simulate slow macOS sshd banner response (~1.5s delay after TCP accept).
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_millis(1500));
+                let _ = stream.write_all(b"SSH-2.0-OpenSSH_9.9\r\n");
+                let _ = stream.flush();
+            }
+        });
+
+        write_fake_instance(
+            &state_dir,
+            "heavy-load-vm",
+            "127.0.0.1",
+            port,
+            "booting",
+            false,
+            "AppleARMPE: booting macOS under heavy nested-KVM load\n",
+        );
+
+        let req = WaitReadyRequest {
+            vm: "heavy-load-vm".to_string(),
+            state_dir: state_dir.clone(),
+            timeout: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(100),
+        };
+        let report = wait_ready(&req).expect(
+            "wait_ready must succeed when sshd banner arrives after ~1.5s with probe_timeout=5s",
+        );
+        server.join().expect("join slow mock ssh server");
+
+        assert_eq!(report.vm, "heavy-load-vm");
+        assert_eq!(report.ssh_port, port);
+        assert_eq!(report.banner, "SSH-2.0-OpenSSH_9.9");
+        assert!(
+            report.elapsed_ms >= 1400,
+            "expected elapsed_ms >= 1400ms, got {}ms",
+            report.elapsed_ms
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sync_direction_validation_and_scp_args() {
+        use runner_cli::control::{SyncDirection, SyncRequest, build_scp_args, sync_files};
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            SyncDirection::from_cli_str("push").expect("push"),
+            SyncDirection::Push
+        );
+        assert_eq!(
+            SyncDirection::from_cli_str("PULL").expect("pull"),
+            SyncDirection::Pull
+        );
+        assert!(matches!(
+            SyncDirection::from_cli_str("sideways"),
+            Err(ControlError::InvalidArgument(_))
+        ));
+
+        let push_args = build_scp_args(
+            "dev-vm",
+            "127.0.0.1",
+            2222,
+            "builder",
+            Some(Path::new("/tmp/id_ed25519")),
+            15,
+            Path::new("/tmp/local-dir"),
+            "/Users/builder/work",
+            SyncDirection::Push,
+        )
+        .expect("valid push scp args");
+        assert_eq!(push_args[0], "-r");
+        assert!(push_args.windows(2).any(|w| w[0] == "-P" && w[1] == "2222"));
+        assert!(
+            push_args
+                .windows(2)
+                .any(|w| w[0] == "-i" && w[1] == "/tmp/id_ed25519")
+        );
+        assert_eq!(
+            &push_args[push_args.len() - 2..],
+            &["/tmp/local-dir", "builder@127.0.0.1:/Users/builder/work"]
+        );
+
+        let pull_args = build_scp_args(
+            "dev-vm",
+            "127.0.0.1",
+            2222,
+            "builder",
+            None,
+            10,
+            Path::new("/tmp/out"),
+            "/Users/builder/artifacts",
+            SyncDirection::Pull,
+        )
+        .expect("valid pull scp args");
+        assert_eq!(
+            &pull_args[pull_args.len() - 2..],
+            &["builder@127.0.0.1:/Users/builder/artifacts", "/tmp/out"]
+        );
+
+        // Reject non-loopback host.
+        assert!(matches!(
+            build_scp_args(
+                "dev-vm",
+                "0.0.0.0",
+                2222,
+                "builder",
+                None,
+                10,
+                Path::new("/tmp/a"),
+                "/tmp/b",
+                SyncDirection::Push
+            ),
+            Err(ControlError::NonLoopbackSshHost { .. })
+        ));
+
+        // End-to-end sync_files with mock scp binary.
+        let root = unique_temp_dir("sync-mock");
+        let state_dir = root.join("state");
+        write_fake_instance(
+            &state_dir,
+            "sync-vm",
+            "127.0.0.1",
+            22444,
+            "ready",
+            false,
+            "",
+        );
+
+        let mock_scp = root.join("mock-scp.sh");
+        fs::write(&mock_scp, "#!/bin/sh\necho \"MOCK_SCP: $*\"\nexit 0\n").expect("write mock scp");
+        fs::set_permissions(&mock_scp, fs::Permissions::from_mode(0o755)).expect("chmod mock scp");
+
+        let mut req = SyncRequest::new(
+            "sync-vm",
+            PathBuf::from("/tmp/src"),
+            "/Users/builder/dst",
+            state_dir,
+        );
+        req.scp_bin = mock_scp;
+        req.direction = SyncDirection::Push;
+
+        let res = sync_files(&req).expect("sync_files must succeed with mock scp");
+        assert_eq!(res.exit_code, 0);
+        assert!(res.stdout.contains("-P 22444"));
+        assert!(res.stdout.contains("127.0.0.1:/Users/builder/dst"));
 
         let _ = fs::remove_dir_all(&root);
     }

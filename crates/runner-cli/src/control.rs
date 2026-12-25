@@ -34,11 +34,17 @@ use crate::qemu::LOOPBACK_IPV4;
 /// Default OpenSSH client executable resolved via `PATH`.
 pub const DEFAULT_SSH_BIN: &str = "ssh";
 
+/// Default OpenSSH `scp` executable resolved via `PATH`.
+pub const DEFAULT_SCP_BIN: &str = "scp";
+
 /// Default guest SSH username matching single-user provisioning.
 pub const DEFAULT_SSH_USER: &str = DEFAULT_PROVISION_USERNAME;
 
 /// Default `wait-ready` timeout in seconds.
 pub const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 120;
+
+/// Default per-probe TCP connect + SSH banner read timeout in seconds.
+pub const DEFAULT_WAIT_PROBE_TIMEOUT_SECS: u64 = 15;
 
 /// Default `wait-ready` poll interval in milliseconds.
 pub const DEFAULT_WAIT_POLL_MS: u64 = 250;
@@ -293,18 +299,21 @@ pub struct WaitReadyRequest {
     pub state_dir: PathBuf,
     /// Maximum time to wait for SSH banner readiness.
     pub timeout: Duration,
+    /// Per-probe timeout for TCP connect + `SSH-2.0-` banner read.
+    pub probe_timeout: Duration,
     /// Polling interval between console panic checks and TCP probes.
     pub poll_interval: Duration,
 }
 
 impl WaitReadyRequest {
-    /// Creates a `WaitReadyRequest` with standard timeout and poll interval defaults.
+    /// Creates a `WaitReadyRequest` with standard timeout, probe timeout, and poll interval defaults.
     #[must_use]
     pub fn new(vm: impl Into<String>, state_dir: PathBuf) -> Self {
         Self {
             vm: vm.into(),
             state_dir,
             timeout: Duration::from_secs(DEFAULT_WAIT_TIMEOUT_SECS),
+            probe_timeout: Duration::from_secs(DEFAULT_WAIT_PROBE_TIMEOUT_SECS),
             poll_interval: Duration::from_millis(DEFAULT_WAIT_POLL_MS),
         }
     }
@@ -339,6 +348,11 @@ pub fn wait_ready(req: &WaitReadyRequest) -> Result<ReadyReport, ControlError> {
     if req.timeout.is_zero() {
         return Err(ControlError::InvalidArgument(
             "wait-ready --timeout must be greater than 0".to_string(),
+        ));
+    }
+    if req.probe_timeout < Duration::from_secs(1) {
+        return Err(ControlError::InvalidArgument(
+            "wait-ready --probe-timeout must be >= 1 second".to_string(),
         ));
     }
     if req.poll_interval.is_zero() {
@@ -378,7 +392,7 @@ pub fn wait_ready(req: &WaitReadyRequest) -> Result<ReadyReport, ControlError> {
         let now = Instant::now();
         let remaining = deadline.saturating_duration_since(now);
         if !remaining.is_zero() {
-            let probe_timeout = remaining.min(Duration::from_millis(500));
+            let probe_timeout = remaining.min(req.probe_timeout);
             if let Some(banner) = probe_ssh_banner(addr, probe_timeout) {
                 let _ = update_instance_state(&meta.instance_dir, InstanceState::Ready);
                 return Ok(ReadyReport {
@@ -422,14 +436,18 @@ pub fn wait_ready(req: &WaitReadyRequest) -> Result<ReadyReport, ControlError> {
 }
 
 fn probe_ssh_banner(addr: SocketAddr, timeout: Duration) -> Option<String> {
+    let probe_deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
 
     let mut buf = [0u8; 256];
     let mut collected = Vec::with_capacity(64);
-    let read_deadline = Instant::now() + timeout;
 
     while collected.len() < 256 {
+        let remaining = probe_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -445,14 +463,11 @@ fn probe_ssh_banner(addr: SocketAddr, timeout: Duration) -> Option<String> {
                 break;
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                if Instant::now() >= read_deadline {
+                if Instant::now() >= probe_deadline {
                     break;
                 }
             }
             Err(_) => return None,
-        }
-        if Instant::now() >= read_deadline {
-            break;
         }
     }
 
@@ -742,6 +757,265 @@ pub fn exec_command(req: &ExecRequest) -> Result<ExecResult, ControlError> {
         stderr,
         ssh_args,
         vsock_probe,
+    })
+}
+
+/// Transfer direction for `arm-mac-kvm sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncDirection {
+    /// Copy from host `local_path` to guest `remote_path` (default).
+    #[default]
+    Push,
+    /// Copy from guest `remote_path` to host `local_path`.
+    Pull,
+}
+
+impl SyncDirection {
+    /// Parses CLI `--direction` value (`push` | `pull`).
+    ///
+    /// # Errors
+    /// Returns [`ControlError::InvalidArgument`] for unrecognized directions.
+    pub fn from_cli_str(value: &str) -> Result<Self, ControlError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "push" => Ok(Self::Push),
+            "pull" => Ok(Self::Pull),
+            other => Err(ControlError::InvalidArgument(format!(
+                "invalid --direction '{other}' (expected 'push' or 'pull')"
+            ))),
+        }
+    }
+
+    /// Returns canonical lowercase CLI identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::Pull => "pull",
+        }
+    }
+}
+
+impl fmt::Display for SyncDirection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Request parameters for `arm-mac-kvm sync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRequest {
+    /// Target VM instance name.
+    pub vm: String,
+    /// Host local file or directory path.
+    pub local_path: PathBuf,
+    /// Guest remote file or directory path.
+    pub remote_path: String,
+    /// Transfer direction (`Push` = host -> guest, `Pull` = guest -> host).
+    pub direction: SyncDirection,
+    /// Guest SSH username.
+    pub user: String,
+    /// Optional SSH private key path (`-i <key>`).
+    pub identity: Option<PathBuf>,
+    /// OpenSSH `ConnectTimeout` in seconds.
+    pub timeout_secs: u64,
+    /// Root state directory containing `instances/`.
+    pub state_dir: PathBuf,
+    /// Configurable `scp` binary path (defaults to `scp`).
+    pub scp_bin: PathBuf,
+}
+
+impl SyncRequest {
+    /// Creates a `SyncRequest` with standard defaults (`Push`, default user/timeout/`scp`).
+    #[must_use]
+    pub fn new(
+        vm: impl Into<String>,
+        local_path: PathBuf,
+        remote_path: impl Into<String>,
+        state_dir: PathBuf,
+    ) -> Self {
+        Self {
+            vm: vm.into(),
+            local_path,
+            remote_path: remote_path.into(),
+            direction: SyncDirection::Push,
+            user: DEFAULT_SSH_USER.to_string(),
+            identity: None,
+            timeout_secs: DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
+            state_dir,
+            scp_bin: PathBuf::from(DEFAULT_SCP_BIN),
+        }
+    }
+}
+
+/// Captured output and exit code returned by [`sync_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncResult {
+    /// Exact exit code returned by `scp`.
+    pub exit_code: i32,
+    /// Captured UTF-8 (lossy) standard output.
+    pub stdout: String,
+    /// Captured UTF-8 (lossy) standard error.
+    pub stderr: String,
+    /// Exact arguments passed to the `scp` executable.
+    pub scp_args: Vec<String>,
+}
+
+/// Builds strict loopback `scp -r -P <ssh_port>` arguments for host<->guest file sync.
+///
+/// Enforces:
+/// - `-r`
+/// - `-o BatchMode=yes`
+/// - `-o StrictHostKeyChecking=no`
+/// - `-o UserKnownHostsFile=/dev/null`
+/// - `-o ConnectTimeout=<secs>`
+/// - `-o LogLevel=ERROR`
+/// - `-P <ssh_port>`
+/// - optional `-i <identity>`
+/// - `<local>` `<user>@127.0.0.1:<remote>` for [`SyncDirection::Push`] or reversed for [`SyncDirection::Pull`]
+///
+/// # Errors
+/// Returns [`ControlError::NonLoopbackSshHost`] or [`ControlError::InvalidArgument`]
+/// if validation fails.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scp_args(
+    vm_name: &str,
+    ssh_host: &str,
+    ssh_port: u16,
+    user: &str,
+    identity: Option<&Path>,
+    connect_timeout_secs: u64,
+    local_path: &Path,
+    remote_path: &str,
+    direction: SyncDirection,
+) -> Result<Vec<String>, ControlError> {
+    if ssh_host != LOOPBACK_IPV4 {
+        return Err(ControlError::NonLoopbackSshHost {
+            name: vm_name.to_string(),
+            host: ssh_host.to_string(),
+        });
+    }
+    if ssh_port == 0 {
+        return Err(ControlError::InvalidArgument(
+            "SSH port must be non-zero".to_string(),
+        ));
+    }
+    let trimmed_user = user.trim();
+    if trimmed_user.is_empty()
+        || trimmed_user
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+    {
+        return Err(ControlError::InvalidArgument(format!(
+            "invalid SSH user '{user}'"
+        )));
+    }
+    if connect_timeout_secs == 0 {
+        return Err(ControlError::InvalidArgument(
+            "SSH connect timeout must be >= 1 second".to_string(),
+        ));
+    }
+
+    let local_str = local_path.to_str().ok_or_else(|| {
+        ControlError::InvalidArgument("local_path is not valid UTF-8".to_string())
+    })?;
+    if local_str.trim().is_empty() {
+        return Err(ControlError::InvalidArgument(
+            "local_path must not be empty".to_string(),
+        ));
+    }
+
+    let trimmed_remote = remote_path.trim();
+    if trimmed_remote.is_empty()
+        || trimmed_remote
+            .chars()
+            .any(|c| c == '\n' || c == '\r' || c == '\0')
+    {
+        return Err(ControlError::InvalidArgument(
+            "remote_path must not be empty or contain control characters".to_string(),
+        ));
+    }
+
+    let mut args = Vec::with_capacity(18);
+    args.push("-r".to_string());
+    args.push("-o".to_string());
+    args.push("BatchMode=yes".to_string());
+    args.push("-o".to_string());
+    args.push("StrictHostKeyChecking=no".to_string());
+    args.push("-o".to_string());
+    args.push("UserKnownHostsFile=/dev/null".to_string());
+    args.push("-o".to_string());
+    args.push(format!("ConnectTimeout={connect_timeout_secs}"));
+    args.push("-o".to_string());
+    args.push("LogLevel=ERROR".to_string());
+    args.push("-P".to_string());
+    args.push(ssh_port.to_string());
+
+    if let Some(id_path) = identity {
+        let id_text = id_path.to_str().ok_or_else(|| {
+            ControlError::InvalidArgument("SSH identity path is not valid UTF-8".to_string())
+        })?;
+        if id_text.trim().is_empty() {
+            return Err(ControlError::InvalidArgument(
+                "SSH identity path must not be empty".to_string(),
+            ));
+        }
+        args.push("-i".to_string());
+        args.push(id_text.to_string());
+    }
+
+    let remote_spec = format!("{trimmed_user}@{LOOPBACK_IPV4}:{trimmed_remote}");
+    match direction {
+        SyncDirection::Push => {
+            args.push(local_str.to_string());
+            args.push(remote_spec);
+        }
+        SyncDirection::Pull => {
+            args.push(remote_spec);
+            args.push(local_str.to_string());
+        }
+    }
+
+    Ok(args)
+}
+
+/// Transfers files or directories between host and guest over loopback `127.0.0.1:<ssh_port>`
+/// using `scp -r -P <port>`.
+///
+/// # Errors
+/// Returns [`ControlError`] if validation fails, instance metadata is missing,
+/// or `scp` cannot be spawned.
+pub fn sync_files(req: &SyncRequest) -> Result<SyncResult, ControlError> {
+    let meta = load_instance_metadata(&req.state_dir, &req.vm)?;
+    let scp_args = build_scp_args(
+        &meta.name,
+        &meta.ssh_host,
+        meta.ssh_port,
+        &req.user,
+        req.identity.as_deref(),
+        req.timeout_secs,
+        &req.local_path,
+        &req.remote_path,
+        req.direction,
+    )?;
+
+    let output = Command::new(&req.scp_bin)
+        .args(&scp_args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| ControlError::SshSpawnFailed {
+            bin: req.scp_bin.clone(),
+            detail: err.to_string(),
+        })?;
+
+    let exit_code = extract_exit_code(&output.status);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    Ok(SyncResult {
+        exit_code,
+        stdout,
+        stderr,
+        scp_args,
     })
 }
 

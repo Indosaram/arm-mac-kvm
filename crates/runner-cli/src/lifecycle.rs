@@ -36,7 +36,8 @@ use crate::ambrosia::{AmbrosiaBundle, AmbrosiaBundleConfig, AmbrosiaError};
 use crate::import::validate_image_name;
 use crate::qemu::{
     Accel, DEFAULT_AMBROSIA_BIOS, DEFAULT_QEMU_BIN, DEFAULT_QEMU_IMG_BIN, DEFAULT_VSOCK_GUEST_CID,
-    LOOPBACK_IPV4, QemuArgError, QemuLaunchConfig, build_qemu_args,
+    DiskCache, DiskDiscard, LOOPBACK_IPV4, PortForward, QemuArgError, QemuLaunchConfig,
+    build_qemu_args,
 };
 use crate::restore::XlateMode;
 use crate::timer::APPLE_SILICON_FREQ_HZ;
@@ -140,6 +141,13 @@ pub enum LifecycleError {
         /// Expected directory path.
         path: PathBuf,
     },
+    /// Target instance is currently running when a stopped-only operation (e.g. `reset`) was requested.
+    InstanceRunning {
+        /// Instance identifier.
+        name: String,
+        /// Live QEMU process ID.
+        pid: u32,
+    },
     /// Headless QEMU argument validation failed.
     QemuArgs(QemuArgError),
     /// `Ambrosia` configuration generation failed.
@@ -215,6 +223,10 @@ impl fmt::Display for LifecycleError {
             Self::InstanceNotFound { name, path } => {
                 write!(f, "VM instance '{name}' not found at '{}'", path.display())
             }
+            Self::InstanceRunning { name, pid } => write!(
+                f,
+                "VM instance '{name}' is still running (pid {pid}); stop or destroy it before resetting"
+            ),
             Self::QemuArgs(err) => write!(f, "QEMU argument error: {err}"),
             Self::Ambrosia(err) => write!(f, "Ambrosia config error: {err}"),
             Self::OverlayFailed {
@@ -268,6 +280,12 @@ pub struct UpRequest {
     pub xlate_mode: XlateMode,
     /// Optional explicit `127.0.0.1` SSH port; when `None`, an ephemeral port is allocated.
     pub ssh_port: Option<u16>,
+    /// Additional loopback-only TCP port forwards (`127.0.0.1:<host>-:<guest>`).
+    pub port_forwards: Vec<PortForward>,
+    /// Discard/TRIM policy for the root `virtio-blk` drive (`unmap` | `ignore`).
+    pub disk_discard: DiskDiscard,
+    /// Host page-cache mode for the root `virtio-blk` drive (`writeback` | `none` | `unsafe`).
+    pub disk_cache: DiskCache,
     /// Optional `--probe-vsock` flag attaching `vhost-vsock-pci`.
     pub probe_vsock: bool,
     /// Root state directory containing `images/` and `instances/`.
@@ -295,6 +313,9 @@ impl UpRequest {
             accel: Accel::Kvm,
             xlate_mode: XlateMode::Auto,
             ssh_port: None,
+            port_forwards: Vec::new(),
+            disk_discard: DiskDiscard::Unmap,
+            disk_cache: DiskCache::Writeback,
             probe_vsock: false,
             state_dir,
             qemu_bin: PathBuf::from(DEFAULT_QEMU_BIN),
@@ -405,6 +426,9 @@ pub fn plan_qemu_launch_args(req: &UpRequest) -> Result<Vec<String>, LifecycleEr
         accel: req.accel,
         ssh_bind_host: LOOPBACK_IPV4.to_string(),
         ssh_port,
+        port_forwards: req.port_forwards.clone(),
+        disk_discard: req.disk_discard,
+        disk_cache: req.disk_cache,
         ecid: base.ecid,
         probe_vsock: req.probe_vsock,
         vsock_guest_cid: DEFAULT_VSOCK_GUEST_CID,
@@ -447,6 +471,8 @@ pub struct InstanceRecord {
     pub ssh_host: String,
     /// Loopback SSH forwarded TCP port.
     pub ssh_port: u16,
+    /// Additional loopback-only TCP port forwards (`127.0.0.1:<host>-:<guest>`).
+    pub port_forwards: Vec<PortForward>,
     /// Virtualization accelerator (`kvm` or `tcg`).
     pub accel: Accel,
     /// vCPU count.
@@ -485,9 +511,14 @@ impl InstanceRecord {
         let pid_json = self
             .pid
             .map_or_else(|| "null".to_string(), |p| p.to_string());
+        let port_forward_items: Vec<String> = self
+            .port_forwards
+            .iter()
+            .map(|pf| json_string(&pf.to_string()))
+            .collect();
 
         format!(
-            "{{\n  \"name\": {},\n  \"base_image\": {},\n  \"state\": {},\n  \"state_history\": [{}],\n  \"pid\": {},\n  \"ssh_host\": {},\n  \"ssh_port\": {},\n  \"accel\": {},\n  \"cpus\": {},\n  \"mem_gb\": {},\n  \"xlate_mode\": {},\n  \"probe_vsock\": {},\n  \"created_epoch_secs\": {},\n  \"instance_dir\": {},\n  \"console_log\": {},\n  \"qmp_socket\": {},\n  \"overlay_disk\": {},\n  \"aux_image\": {},\n  \"ambrosia_config\": {}\n}}\n",
+            "{{\n  \"name\": {},\n  \"base_image\": {},\n  \"state\": {},\n  \"state_history\": [{}],\n  \"pid\": {},\n  \"ssh_host\": {},\n  \"ssh_port\": {},\n  \"port_forwards\": [{}],\n  \"accel\": {},\n  \"cpus\": {},\n  \"mem_gb\": {},\n  \"xlate_mode\": {},\n  \"probe_vsock\": {},\n  \"created_epoch_secs\": {},\n  \"instance_dir\": {},\n  \"console_log\": {},\n  \"qmp_socket\": {},\n  \"overlay_disk\": {},\n  \"aux_image\": {},\n  \"ambrosia_config\": {}\n}}\n",
             json_string(&self.name),
             json_string(&self.base_image),
             json_string(self.state.as_str()),
@@ -495,6 +526,7 @@ impl InstanceRecord {
             pid_json,
             json_string(&self.ssh_host),
             self.ssh_port,
+            port_forward_items.join(", "),
             json_string(self.accel.as_str()),
             self.cpus,
             self.mem_gb,
@@ -547,6 +579,8 @@ pub struct InstanceStatus {
     pub ssh_host: String,
     /// Loopback SSH forwarded TCP port.
     pub ssh_port: u16,
+    /// Additional loopback-only TCP port forwards (`127.0.0.1:<host>-:<guest>`).
+    pub port_forwards: Vec<PortForward>,
     /// Virtualization accelerator (`kvm` or `tcg`).
     pub accel: Accel,
     /// vCPU count.
@@ -788,6 +822,7 @@ pub fn up_instance_with_report(
     if req.ssh_port == Some(0) {
         return Err(LifecycleError::QemuArgs(QemuArgError::InvalidSshPort(0)));
     }
+    validate_port_forwards_pre_alloc(req.ssh_port, &req.port_forwards)?;
 
     // 2. Host preflight check MUST run BEFORE creating overlays or spawning QEMU.
     check_host_preflight(req.accel, report)?;
@@ -816,7 +851,7 @@ pub fn up_instance_with_report(
 
     let ssh_port = match req.ssh_port {
         Some(port) => port,
-        None => allocate_loopback_port()?,
+        None => allocate_non_colliding_ssh_port(&req.port_forwards)?,
     };
 
     let console_log = instance_dir.join("console.log");
@@ -837,6 +872,7 @@ pub fn up_instance_with_report(
         pid: None,
         ssh_host: LOOPBACK_IPV4.to_string(),
         ssh_port,
+        port_forwards: req.port_forwards.clone(),
         accel: req.accel,
         cpus: req.cpus,
         mem_gb: req.mem_gb,
@@ -911,6 +947,9 @@ pub fn up_instance_with_report(
         accel: req.accel,
         ssh_bind_host: LOOPBACK_IPV4.to_string(),
         ssh_port,
+        port_forwards: req.port_forwards.clone(),
+        disk_discard: req.disk_discard,
+        disk_cache: req.disk_cache,
         ecid: base.ecid,
         probe_vsock: req.probe_vsock,
         vsock_guest_cid: DEFAULT_VSOCK_GUEST_CID,
@@ -1126,6 +1165,10 @@ fn load_instance_status(instance_dir: &Path) -> Result<InstanceStatus, Lifecycle
     let ssh_port = extract_json_u64(&raw, "ssh_port")
         .and_then(|v| u16::try_from(v).ok())
         .unwrap_or(0);
+    let port_forwards = extract_json_string_array(&raw, "port_forwards")
+        .into_iter()
+        .filter_map(|s| PortForward::from_cli_str(&s).ok())
+        .collect();
     let accel = extract_json_string(&raw, "accel")
         .and_then(|s| Accel::from_cli_str(&s).ok())
         .unwrap_or(Accel::Kvm);
@@ -1157,6 +1200,7 @@ fn load_instance_status(instance_dir: &Path) -> Result<InstanceStatus, Lifecycle
         pid,
         ssh_host,
         ssh_port,
+        port_forwards,
         accel,
         cpus,
         mem_gb,
@@ -1270,8 +1314,13 @@ pub fn format_status_json(instances: &[InstanceStatus]) -> String {
         let pid_json = inst
             .pid
             .map_or_else(|| "null".to_string(), |p| p.to_string());
+        let pf_items: Vec<String> = inst
+            .port_forwards
+            .iter()
+            .map(|pf| json_string(&pf.to_string()))
+            .collect();
         out.push_str(&format!(
-            "  {{\n    \"name\": {},\n    \"base_image\": {},\n    \"state\": {},\n    \"alive\": {},\n    \"pid\": {},\n    \"ssh_host\": {},\n    \"ssh_port\": {},\n    \"accel\": {},\n    \"cpus\": {},\n    \"mem_gb\": {},\n    \"console_log\": {},\n    \"qmp_socket\": {}\n  }}",
+            "  {{\n    \"name\": {},\n    \"base_image\": {},\n    \"state\": {},\n    \"alive\": {},\n    \"pid\": {},\n    \"ssh_host\": {},\n    \"ssh_port\": {},\n    \"port_forwards\": [{}],\n    \"accel\": {},\n    \"cpus\": {},\n    \"mem_gb\": {},\n    \"console_log\": {},\n    \"qmp_socket\": {}\n  }}",
             json_string(&inst.name),
             json_string(&inst.base_image),
             json_string(inst.state.as_str()),
@@ -1279,6 +1328,7 @@ pub fn format_status_json(instances: &[InstanceStatus]) -> String {
             pid_json,
             json_string(&inst.ssh_host),
             inst.ssh_port,
+            pf_items.join(", "),
             json_string(inst.accel.as_str()),
             inst.cpus,
             inst.mem_gb,
@@ -1364,7 +1414,12 @@ pub fn destroy_instance(req: &DestroyRequest) -> Result<DestroyResult, Lifecycle
         }
     }
 
-    // Step 4: Remove instance directory completely; NEVER touch <state_dir>/images/.
+    // Step 4: Cleanly remove stale qmp.sock / qemu.pid even if QEMU already exited,
+    // make any read-only files writable, and remove instance directory completely;
+    // NEVER touch <state_dir>/images/.
+    remove_file_if_exists(&qmp_socket);
+    remove_file_if_exists(&instance_dir.join("qemu.pid"));
+    make_tree_writable(&instance_dir);
     fs::remove_dir_all(&instance_dir).map_err(|source| LifecycleError::Io {
         context: format!("remove instance directory '{}'", instance_dir.display()),
         source,
@@ -1378,6 +1433,568 @@ pub fn destroy_instance(req: &DestroyRequest) -> Result<DestroyResult, Lifecycle
         forced_kill,
         instance_dir_removed: !instance_dir.exists(),
     })
+}
+
+/// Request parameters for `arm-mac-kvm gc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcRequest {
+    /// Root state directory containing `instances/`.
+    pub state_dir: PathBuf,
+    /// When `true`, deletes dead instance directories instead of only cleaning stale files.
+    pub prune: bool,
+}
+
+impl GcRequest {
+    /// Creates a `GcRequest` for the given state directory and prune mode.
+    #[must_use]
+    pub fn new(state_dir: PathBuf, prune: bool) -> Self {
+        Self { state_dir, prune }
+    }
+}
+
+/// Cleanup record for a single stale/dead VM instance inspected by [`gc_instances`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcEntry {
+    /// Instance name.
+    pub name: String,
+    /// Stale PID found in `qemu.pid` or `instance.json`, if any.
+    pub stale_pid: Option<u32>,
+    /// Whether a stale `qemu.pid` file was removed.
+    pub removed_pid_file: bool,
+    /// Whether a stale `qmp.sock` file was removed.
+    pub removed_qmp_socket: bool,
+    /// Whether `instance.json` was updated to `stopped`.
+    pub state_updated: bool,
+    /// Whether the entire dead instance directory was deleted (`--prune`).
+    pub pruned: bool,
+}
+
+/// Aggregate summary returned by [`gc_instances`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GcReport {
+    /// Total instance directories scanned under `<state_dir>/instances/`.
+    pub scanned: usize,
+    /// Number of instances with a live QEMU process (left untouched).
+    pub alive: usize,
+    /// Stale/dead instances cleaned or pruned.
+    pub cleaned: Vec<GcEntry>,
+}
+
+/// Scans `<state_dir>/instances/*` for dead/stale QEMU instances, cleaning stale
+/// `qmp.sock` and `qemu.pid` files and marking `instance.json` as `stopped` (or
+/// removing dead instance directories cleanly when `req.prune` is `true`).
+///
+/// # Errors
+/// Returns [`LifecycleError::Io`] if `<state_dir>/instances/` cannot be read or
+/// a dead instance directory cannot be removed.
+pub fn gc_instances(req: &GcRequest) -> Result<GcReport, LifecycleError> {
+    let instances_root = req.state_dir.join("instances");
+    if !instances_root.is_dir() {
+        return Ok(GcReport {
+            scanned: 0,
+            alive: 0,
+            cleaned: Vec::new(),
+        });
+    }
+
+    let entries = fs::read_dir(&instances_root).map_err(|source| LifecycleError::Io {
+        context: format!("read instances directory '{}'", instances_root.display()),
+        source,
+    })?;
+
+    let mut dirs = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| LifecycleError::Io {
+            context: format!("iterate instances directory '{}'", instances_root.display()),
+            source,
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+
+    let mut scanned = 0usize;
+    let mut alive = 0usize;
+    let mut cleaned = Vec::new();
+
+    for dir in dirs {
+        scanned += 1;
+        let name = dir
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let pid_path = dir.join("qemu.pid");
+        let qmp_path = dir.join("qmp.sock");
+        let json_path = dir.join("instance.json");
+
+        let json_raw = fs::read_to_string(&json_path).ok();
+        let pid = read_pid_file(&pid_path).or_else(|| {
+            json_raw
+                .as_deref()
+                .and_then(|raw| extract_json_u64(raw, "pid"))
+                .and_then(|v| u32::try_from(v).ok())
+        });
+
+        if pid.is_some_and(is_pid_alive) {
+            alive += 1;
+            continue;
+        }
+
+        let had_pid_file = pid_path.exists();
+        let had_qmp_socket = qmp_path.exists();
+
+        if req.prune {
+            remove_file_if_exists(&qmp_path);
+            remove_file_if_exists(&pid_path);
+            make_tree_writable(&dir);
+            fs::remove_dir_all(&dir).map_err(|source| LifecycleError::Io {
+                context: format!("prune dead instance directory '{}'", dir.display()),
+                source,
+            })?;
+            cleaned.push(GcEntry {
+                name,
+                stale_pid: pid,
+                removed_pid_file: had_pid_file,
+                removed_qmp_socket: had_qmp_socket,
+                state_updated: false,
+                pruned: true,
+            });
+            continue;
+        }
+
+        let mut removed_pid_file = false;
+        let mut removed_qmp_socket = false;
+        if had_qmp_socket {
+            remove_file_if_exists(&qmp_path);
+            removed_qmp_socket = !qmp_path.exists();
+        }
+        if had_pid_file {
+            remove_file_if_exists(&pid_path);
+            removed_pid_file = !pid_path.exists();
+        }
+
+        let mut state_updated = false;
+        if let Some(raw) = json_raw.as_deref() {
+            let stored_state = extract_json_string(raw, "state")
+                .and_then(|s| InstanceState::parse(&s))
+                .unwrap_or(InstanceState::Stopped);
+            let stored_pid = extract_json_u64(raw, "pid");
+            if stored_state != InstanceState::Stopped || stored_pid.is_some() {
+                update_instance_json_stopped(&json_path, raw)?;
+                state_updated = true;
+            }
+        }
+
+        if removed_pid_file || removed_qmp_socket || state_updated {
+            cleaned.push(GcEntry {
+                name,
+                stale_pid: pid,
+                removed_pid_file,
+                removed_qmp_socket,
+                state_updated,
+                pruned: false,
+            });
+        }
+    }
+
+    Ok(GcReport {
+        scanned,
+        alive,
+        cleaned,
+    })
+}
+
+/// Formats a [`GcReport`] as a concise human-readable summary.
+#[must_use]
+pub fn format_gc_table(report: &GcReport) -> String {
+    let mut out = format!(
+        "GC complete: scanned={}, alive={}, cleaned={}\n",
+        report.scanned,
+        report.alive,
+        report.cleaned.len()
+    );
+    for entry in &report.cleaned {
+        let action = if entry.pruned { "pruned" } else { "cleaned" };
+        out.push_str(&format!(
+            "  - {} ({}, stale_pid={}, removed_pid={}, removed_qmp={}, state_stopped={})\n",
+            entry.name,
+            action,
+            entry
+                .stale_pid
+                .map_or_else(|| "-".to_string(), |p| p.to_string()),
+            entry.removed_pid_file,
+            entry.removed_qmp_socket,
+            entry.state_updated,
+        ));
+    }
+    out
+}
+
+/// Formats a [`GcReport`] as deterministic pretty-printed JSON.
+#[must_use]
+pub fn format_gc_json(report: &GcReport) -> String {
+    let cleaned_json = if report.cleaned.is_empty() {
+        "[]".to_string()
+    } else {
+        let mut buf = String::from("[\n");
+        for (idx, entry) in report.cleaned.iter().enumerate() {
+            let pid_json = entry
+                .stale_pid
+                .map_or_else(|| "null".to_string(), |p| p.to_string());
+            buf.push_str(&format!(
+                "    {{\n      \"name\": {},\n      \"stale_pid\": {},\n      \"removed_pid_file\": {},\n      \"removed_qmp_socket\": {},\n      \"state_updated\": {},\n      \"pruned\": {}\n    }}",
+                json_string(&entry.name),
+                pid_json,
+                entry.removed_pid_file,
+                entry.removed_qmp_socket,
+                entry.state_updated,
+                entry.pruned,
+            ));
+            if idx + 1 < report.cleaned.len() {
+                buf.push(',');
+            }
+            buf.push('\n');
+        }
+        buf.push_str("  ]");
+        buf
+    };
+
+    format!(
+        "{{\n  \"scanned\": {},\n  \"alive\": {},\n  \"cleaned\": {}\n}}\n",
+        report.scanned, report.alive, cleaned_json
+    )
+}
+
+/// Request parameters for `arm-mac-kvm reset <name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetRequest {
+    /// Target VM instance name.
+    pub name: String,
+    /// Root state directory containing `images/` and `instances/`.
+    pub state_dir: PathBuf,
+    /// Path or executable name of `qemu-img`.
+    pub qemu_img_bin: PathBuf,
+}
+
+impl ResetRequest {
+    /// Creates a `ResetRequest` with default `qemu-img` binary.
+    #[must_use]
+    pub fn new(name: impl Into<String>, state_dir: PathBuf) -> Self {
+        Self {
+            name: name.into(),
+            state_dir,
+            qemu_img_bin: PathBuf::from(DEFAULT_QEMU_IMG_BIN),
+        }
+    }
+}
+
+/// Result returned by [`reset_instance`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetResult {
+    /// Reset VM instance name.
+    pub name: String,
+    /// Base image name used to recreate the overlay and `aux.img`.
+    pub base_image: String,
+    /// Path to recreated clean 1-level `overlay.qcow2`.
+    pub overlay_disk: PathBuf,
+    /// Path to restored clean `aux.img`.
+    pub aux_image: PathBuf,
+    /// Elapsed milliseconds for overlay + `aux.img` reset.
+    pub elapsed_ms: u128,
+}
+
+/// Resets a stopped VM instance to a clean 1-level `overlay.qcow2` and fresh `aux.img`
+/// backed by its immutable base image without re-importing.
+///
+/// # Errors
+/// Returns [`LifecycleError::InvalidVmName`], [`LifecycleError::InstanceNotFound`],
+/// [`LifecycleError::InstanceRunning`], [`LifecycleError::BaseImageNotFound`],
+/// [`LifecycleError::OverlayFailed`], or [`LifecycleError::Io`].
+pub fn reset_instance(req: &ResetRequest) -> Result<ResetResult, LifecycleError> {
+    let vm_name = validate_image_name(&req.name)
+        .map_err(|_| LifecycleError::InvalidVmName(req.name.clone()))?;
+    let instance_dir = req.state_dir.join("instances").join(&vm_name);
+    let json_path = instance_dir.join("instance.json");
+    if !json_path.is_file() {
+        return Err(LifecycleError::InstanceNotFound {
+            name: vm_name,
+            path: instance_dir,
+        });
+    }
+
+    let raw = fs::read_to_string(&json_path).map_err(|source| LifecycleError::Io {
+        context: format!("read '{}'", json_path.display()),
+        source,
+    })?;
+
+    let pid = read_pid_file(&instance_dir.join("qemu.pid"))
+        .or_else(|| extract_json_u64(&raw, "pid").and_then(|v| u32::try_from(v).ok()));
+    if let Some(live_pid) = pid
+        && is_pid_alive(live_pid)
+    {
+        return Err(LifecycleError::InstanceRunning {
+            name: vm_name,
+            pid: live_pid,
+        });
+    }
+
+    let base_image = extract_json_string(&raw, "base_image").ok_or_else(|| {
+        LifecycleError::InvalidBaseImage {
+            image: vm_name.clone(),
+            reason: "instance.json missing 'base_image' field".to_string(),
+        }
+    })?;
+    let base = load_base_image(&req.state_dir, &base_image)?;
+
+    // Clean any stale runtime files from prior stopped run.
+    remove_file_if_exists(&instance_dir.join("qmp.sock"));
+    remove_file_if_exists(&instance_dir.join("qemu.pid"));
+
+    let overlay_disk = instance_dir.join("overlay.qcow2");
+    let aux_image = instance_dir.join("aux.img");
+
+    let start = Instant::now();
+    if overlay_disk.exists() {
+        let _ = fs::set_permissions(&overlay_disk, fs::Permissions::from_mode(0o644));
+        fs::remove_file(&overlay_disk).map_err(|source| LifecycleError::Io {
+            context: format!("remove old overlay '{}'", overlay_disk.display()),
+            source,
+        })?;
+    }
+    create_qcow2_overlay(
+        &req.qemu_img_bin,
+        &base.disk_path,
+        &base.disk_format,
+        &overlay_disk,
+    )?;
+
+    if aux_image.exists() {
+        let _ = fs::set_permissions(&aux_image, fs::Permissions::from_mode(0o644));
+        fs::remove_file(&aux_image).map_err(|source| LifecycleError::Io {
+            context: format!("remove old aux.img '{}'", aux_image.display()),
+            source,
+        })?;
+    }
+    copy_aux_reflink_or_fallback(&base.aux_path, &aux_image)?;
+
+    update_instance_json_stopped(&json_path, &raw)?;
+
+    Ok(ResetResult {
+        name: vm_name,
+        base_image,
+        overlay_disk,
+        aux_image,
+        elapsed_ms: start.elapsed().as_millis(),
+    })
+}
+
+fn validate_port_forwards_pre_alloc(
+    ssh_port: Option<u16>,
+    port_forwards: &[PortForward],
+) -> Result<(), LifecycleError> {
+    let mut seen = std::collections::HashSet::with_capacity(port_forwards.len());
+    for pf in port_forwards {
+        if pf.host_port == 0 || pf.guest_port == 0 {
+            return Err(LifecycleError::QemuArgs(QemuArgError::InvalidPortForward(
+                format!("'{pf}' (ports must be 1..=65535)"),
+            )));
+        }
+        if ssh_port == Some(pf.host_port) {
+            return Err(LifecycleError::QemuArgs(
+                QemuArgError::PortForwardSshCollision(pf.host_port),
+            ));
+        }
+        if !seen.insert(pf.host_port) {
+            return Err(LifecycleError::QemuArgs(QemuArgError::DuplicateHostPort(
+                pf.host_port,
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn allocate_non_colliding_ssh_port(port_forwards: &[PortForward]) -> Result<u16, LifecycleError> {
+    for _ in 0..16 {
+        let port = allocate_loopback_port()?;
+        if !port_forwards.iter().any(|pf| pf.host_port == port) {
+            return Ok(port);
+        }
+    }
+    allocate_loopback_port()
+}
+
+fn remove_file_if_exists(path: &Path) {
+    if path.exists() || path.symlink_metadata().is_ok() {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn make_tree_writable(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                make_tree_writable(&entry.path());
+            }
+        }
+    } else if meta.is_file() {
+        let mode = meta.permissions().mode();
+        if mode & 0o200 == 0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200));
+        }
+    }
+}
+
+fn update_instance_json_stopped(json_path: &Path, raw: &str) -> Result<(), LifecycleError> {
+    let mut updated = replace_json_string_field(raw, "state", InstanceState::Stopped.as_str())
+        .unwrap_or_else(|| raw.to_string());
+    updated = replace_json_scalar_field(&updated, "pid", "null").unwrap_or(updated);
+    updated = append_state_history(&updated, InstanceState::Stopped.as_str());
+    let _ = fs::set_permissions(json_path, fs::Permissions::from_mode(0o644));
+    fs::write(json_path, updated).map_err(|source| LifecycleError::Io {
+        context: format!("write '{}'", json_path.display()),
+        source,
+    })
+}
+
+fn replace_json_string_field(json: &str, key: &str, new_value: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let key_pos = json.find(&needle)?;
+    let after_key_idx = key_pos + needle.len();
+    let colon_rel = json[after_key_idx..].find(':')?;
+    let after_colon_idx = after_key_idx + colon_rel + 1;
+    let rest = &json[after_colon_idx..];
+    let trimmed_offset = rest.len() - rest.trim_start().len();
+    let quote_start = after_colon_idx + trimmed_offset;
+    if !json[quote_start..].starts_with('"') {
+        return None;
+    }
+
+    let mut escaped = false;
+    let mut quote_end = None;
+    for (rel_idx, ch) in json[quote_start + 1..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => {
+                quote_end = Some(quote_start + 1 + rel_idx + 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let quote_end = quote_end?;
+
+    let mut out = String::with_capacity(json.len() + new_value.len());
+    out.push_str(&json[..quote_start]);
+    out.push_str(&json_string(new_value));
+    out.push_str(&json[quote_end..]);
+    Some(out)
+}
+
+fn replace_json_scalar_field(json: &str, key: &str, new_literal: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let key_pos = json.find(&needle)?;
+    let after_key_idx = key_pos + needle.len();
+    let colon_rel = json[after_key_idx..].find(':')?;
+    let after_colon_idx = after_key_idx + colon_rel + 1;
+    let rest = &json[after_colon_idx..];
+    let trimmed_offset = rest.len() - rest.trim_start().len();
+    let val_start = after_colon_idx + trimmed_offset;
+    let val_len = json[val_start..]
+        .find([',', '\n', '}'])
+        .unwrap_or(json.len() - val_start);
+    let val_end = val_start + val_len;
+
+    let mut out = String::with_capacity(json.len() + new_literal.len());
+    out.push_str(&json[..val_start]);
+    out.push_str(new_literal);
+    out.push_str(&json[val_end..]);
+    Some(out)
+}
+
+fn append_state_history(json: &str, new_state: &str) -> String {
+    let needle = "\"state_history\"";
+    let Some(key_pos) = json.find(needle) else {
+        return json.to_string();
+    };
+    let after_key = key_pos + needle.len();
+    let Some(open_rel) = json[after_key..].find('[') else {
+        return json.to_string();
+    };
+    let open_idx = after_key + open_rel;
+    let Some(close_rel) = json[open_idx..].find(']') else {
+        return json.to_string();
+    };
+    let close_idx = open_idx + close_rel;
+
+    let inner = json[open_idx + 1..close_idx].trim();
+    let quoted_new = json_string(new_state);
+    if inner.ends_with(&quoted_new) {
+        return json.to_string();
+    }
+
+    let mut out = String::with_capacity(json.len() + quoted_new.len() + 2);
+    out.push_str(&json[..close_idx]);
+    if !inner.is_empty() {
+        out.push_str(", ");
+    }
+    out.push_str(&quoted_new);
+    out.push_str(&json[close_idx..]);
+    out
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let Some(key_pos) = json.find(&needle) else {
+        return Vec::new();
+    };
+    let after_key = &json[key_pos + needle.len()..];
+    let Some(colon_pos) = after_key.find(':') else {
+        return Vec::new();
+    };
+    let rest = after_key[colon_pos + 1..].trim_start();
+    if !rest.starts_with('[') {
+        return Vec::new();
+    }
+    let Some(close_pos) = rest.find(']') else {
+        return Vec::new();
+    };
+    let inner = &rest[1..close_pos];
+    let mut items = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            let mut item = String::new();
+            while let Some(next_ch) = chars.next() {
+                match next_ch {
+                    '"' => break,
+                    '\\' => {
+                        if let Some(esc) = chars.next() {
+                            item.push(esc);
+                        }
+                    }
+                    other => item.push(other),
+                }
+            }
+            items.push(item);
+        }
+    }
+    items
 }
 
 /// Checks whether a Unix process ID is currently alive (and not a zombie `Z`).
