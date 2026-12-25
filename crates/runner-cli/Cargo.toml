@@ -10,3 +10,6 @@ description = "Headless ARM64 macOS KVM runner CLI"
 [[bin]]
 name = "arm-mac-kvm"
 path = "src/main.rs"
+
+[dependencies]
+xlate = { path = "../xlate" }
