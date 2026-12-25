@@ -163,13 +163,16 @@ jobs:
             git \
             jq \
             libelf-dev \
+            libfdt-dev \
             libglib2.0-dev \
             libpixman-1-dev \
+            libslirp-dev \
             libssl-dev \
             meson \
             ninja-build \
             pkg-config \
-            python3
+            python3 \
+            zlib1g-dev
 
       - name: Build Rust workspace release binaries
         run: |

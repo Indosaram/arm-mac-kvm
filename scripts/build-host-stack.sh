@@ -356,7 +356,7 @@ all_components = {
             "make ARCH=arm64 defconfig",
             "./scripts/config --enable ARM64_16K_PAGES --enable KVM --enable VFIO --enable VIRTIO",
             "make ARCH=arm64 olddefconfig",
-            f"make ARCH=arm64 -j{jobs} Image modules",
+            f"make ARCH=arm64 -j{jobs} Image",
         ],
         "artifacts": [
             f"{out_dir_norm}/linux/Image",
@@ -374,14 +374,20 @@ all_components = {
         "patches": qemu_patches,
         "configure_flags": [
             "--target-list=aarch64-softmmu",
-            "--disable-vulkan",
             "--disable-gtk",
             "--disable-sdl",
+            "--disable-opengl",
+            "--disable-virglrenderer",
+            "--disable-rutabaga-gfx",
+            "--disable-vnc",
+            "--disable-spice",
+            "--disable-docs",
+            "--enable-slirp",
         ],
         "commands": [
             f"mkdir -p {work_dir}/qemu && cd {work_dir}/qemu && git init && git fetch --depth 1 {qemu_u['url']} {qemu_u['commit']} && git checkout FETCH_HEAD",
             "git apply --check <patches/qemu-vmapple/*.patch> && git apply <patches/qemu-vmapple/*.patch>",
-            f"./configure --target-list=aarch64-softmmu --disable-vulkan --disable-gtk --disable-sdl --prefix={out_dir_norm}/qemu",
+            f"./configure --target-list=aarch64-softmmu --disable-gtk --disable-sdl --disable-opengl --disable-virglrenderer --disable-rutabaga-gfx --disable-vnc --disable-spice --disable-docs --enable-slirp --prefix={out_dir_norm}/qemu",
             f"ninja -C build -j{jobs} qemu-system-aarch64",
         ],
         "artifacts": [
@@ -398,10 +404,11 @@ all_components = {
         "patches": [],
         "commands": [
             f"mkdir -p {work_dir}/ambrosia && cd {work_dir}/ambrosia && git init && git fetch --depth 1 {ambrosia_u['url']} {ambrosia_u['commit']} && git checkout FETCH_HEAD",
-            f"cargo build --release -j {jobs} (or make -j{jobs})",
+            f"make image && cargo build --release -p ambrosia-bundle -j {jobs}",
         ],
         "artifacts": [
-            f"{out_dir_norm}/ambrosia",
+            f"{out_dir_norm}/ambrosia/ambrosia.bin",
+            f"{out_dir_norm}/ambrosia/ambrosia-bundle",
         ],
     },
     "reims-restore": {
@@ -414,10 +421,11 @@ all_components = {
         "patches": reims_patches,
         "commands": [
             f"mkdir -p {work_dir}/reims-restore && cd {work_dir}/reims-restore && git init && git fetch --depth 1 {reims_u['url']} {reims_u['commit']} && git checkout FETCH_HEAD",
-            f"cargo build --release --bin reims-restore -j {jobs} (headless, Vulkan/vGPU excluded)",
+            f"cd crates/reims-restore && cargo build --release --locked -j {jobs}",
+            f"cd crates/reims-ctl && cargo build --release --locked -j {jobs} (headless standalone workspace, Vulkan/SDL3/metal2vulkan excluded)",
         ],
         "artifacts": [
-            f"{out_dir_norm}/reims-restore/reims-restore",
+            f"{out_dir_norm}/reims-restore/reims-ctl",
         ],
     },
 }
@@ -540,7 +548,7 @@ build_linux() {
       fi
     done
 
-    make ARCH=arm64 -j"$jobs" Image modules
+    make ARCH=arm64 -j"$jobs" Image
   )
 
   mkdir -p "${out_abs}/linux"
@@ -565,9 +573,15 @@ build_qemu() {
     cd "$src_dir"
     ./configure \
       --target-list=aarch64-softmmu \
-      --disable-vulkan \
       --disable-gtk \
       --disable-sdl \
+      --disable-opengl \
+      --disable-virglrenderer \
+      --disable-rutabaga-gfx \
+      --disable-vnc \
+      --disable-spice \
+      --disable-docs \
+      --enable-slirp \
       --prefix="${out_abs}/qemu"
     if command -v ninja >/dev/null 2>&1 && [[ -f build/build.ninja ]]; then
       ninja -C build -j"$jobs" qemu-system-aarch64
@@ -602,14 +616,22 @@ build_ambrosia() {
   mkdir -p "${out_abs}/ambrosia"
   (
     cd "$src_dir"
+    if [[ -f Makefile ]]; then
+      make image
+      if [[ -f target/ambrosia.bin ]]; then
+        cp target/ambrosia.bin "${out_abs}/ambrosia/ambrosia.bin"
+      fi
+    fi
     if [[ -f Cargo.toml ]]; then
-      cargo build --release -j "$jobs"
+      if [[ -d crates/ambrosia-bundle ]]; then
+        cargo build --release --locked -p ambrosia-bundle -j "$jobs"
+      else
+        cargo build --release -j "$jobs"
+      fi
       find target/release -maxdepth 1 -type f -perm -111 -exec cp {} "${out_abs}/ambrosia/" \;
-    elif [[ -f Makefile ]]; then
-      make -j"$jobs"
-      find . -maxdepth 2 -type f -name 'ambrosia*' -perm -111 -exec cp {} "${out_abs}/ambrosia/" \;
-    else
-      printf 'ERROR: Unsupported build system in ambrosia checkout\n' >&2
+    fi
+    if [[ ! -f "${out_abs}/ambrosia/ambrosia.bin" ]] && [[ -z "$(ls -A "${out_abs}/ambrosia")" ]]; then
+      printf 'ERROR: No ambrosia firmware or binary artifacts produced\n' >&2
       exit 1
     fi
   )
@@ -630,17 +652,20 @@ build_reims_restore() {
 
   mkdir -p "${out_abs}/reims-restore"
   (
-    cd "$src_dir"
-    if [[ -f Cargo.toml ]]; then
-      if grep -q 'reims-restore' Cargo.toml; then
-        cargo build --release --bin reims-restore -j "$jobs"
-      else
-        cargo build --release -j "$jobs"
+    if [[ -f "${src_dir}/crates/reims-restore/Cargo.toml" ]]; then
+      # Build standalone reims-restore library + reims-ctl CLI workspaces without
+      # pulling in the root reims-vgpu SDL3/Vulkan/metal2vulkan graphics stack.
+      (cd "${src_dir}/crates/reims-restore" && cargo build --release --locked -j "$jobs")
+      if [[ -f "${src_dir}/crates/reims-ctl/Cargo.toml" ]]; then
+        (cd "${src_dir}/crates/reims-ctl" && cargo build --release --locked -j "$jobs")
+        if [[ -x "${src_dir}/crates/reims-ctl/target/release/reims-ctl" ]]; then
+          cp "${src_dir}/crates/reims-ctl/target/release/reims-ctl" "${out_abs}/reims-restore/reims-ctl"
+        fi
       fi
+    elif [[ -f "${src_dir}/Cargo.toml" ]]; then
+      cd "$src_dir"
+      cargo build --release -j "$jobs"
       find target/release -maxdepth 1 -type f -perm -111 -exec cp {} "${out_abs}/reims-restore/" \;
-    elif [[ -f Makefile ]]; then
-      make -j"$jobs"
-      find . -maxdepth 2 -type f -name '*reims*' -perm -111 -exec cp {} "${out_abs}/reims-restore/" \;
     else
       printf 'ERROR: Unsupported build system in reims-vgpu checkout\n' >&2
       exit 1
