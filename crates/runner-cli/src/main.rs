@@ -3,9 +3,16 @@
 //! `arm-mac-kvm` headless ARM64 macOS KVM runner CLI entry point.
 
 use std::env;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{self, ExitCode};
+use std::time::Duration;
 
+use runner_cli::control::{
+    ControlError, DEFAULT_SSH_BIN, DEFAULT_SSH_CONNECT_TIMEOUT_SECS, DEFAULT_SSH_USER,
+    DEFAULT_WAIT_POLL_MS, DEFAULT_WAIT_TIMEOUT_SECS, ExecRequest, LogsRequest, SshRequest,
+    WaitReadyRequest, exec_command, follow_logs, run_ssh_session, wait_ready,
+};
 use runner_cli::import::{
     HostXlatePolicy, ImportError, ImportRequest, XlateStatus, default_state_dir, import_image,
 };
@@ -22,11 +29,15 @@ fn print_root_usage() {
     println!(
         "Usage: {} <subcommand> [options]\n\n\
          Subcommands:\n  \
-           import    Import a Mac Virtualization.framework disk + aux image into the base image store\n  \
-           restore   Restore a macOS IPSW into a read-only base image with pre-seal xlate and SSH bootstrap\n  \
-           up        Launch an ephemeral CoW headless ARM64 macOS VM instance\n  \
-           status    List VM instances and their live process/SSH status\n  \
-           destroy   Shut down a VM instance and remove its CoW overlay without touching base images\n\n\
+           import      Import a Mac Virtualization.framework disk + aux image into the base image store\n  \
+           restore     Restore a macOS IPSW into a read-only base image with pre-seal xlate and SSH bootstrap\n  \
+           up          Launch an ephemeral CoW headless ARM64 macOS VM instance\n  \
+           status      List VM instances and their live process/SSH status\n  \
+           destroy     Shut down a VM instance and remove its CoW overlay without touching base images\n  \
+           wait-ready  Wait for loopback SSH readiness while fast-failing on guest kernel panics\n  \
+           ssh         Open an interactive loopback SSH session into a running VM\n  \
+           exec        Run a command in a running VM over loopback SSH with exact exit-code parity\n  \
+           logs        Read or stream a VM's PL011 serial console.log (plain text or structured JSON)\n\n\
          Run `{} <subcommand> --help` for subcommand options.",
         runner_cli::binary_name(),
         runner_cli::binary_name(),
@@ -607,6 +618,377 @@ fn run_destroy_cli(args: &[String]) -> Result<(), LifecycleError> {
     Ok(())
 }
 
+fn print_wait_ready_usage() {
+    println!(
+        "Usage: {} wait-ready <vm> [options]\n\n\
+         Options:\n  \
+           --timeout <secs>                 Maximum seconds to wait for SSH banner (default: {DEFAULT_WAIT_TIMEOUT_SECS})\n  \
+           --poll-ms <ms>                   Poll interval in milliseconds (default: {DEFAULT_WAIT_POLL_MS})\n  \
+           --state-dir <dir>                Override state directory\n  \
+           -h, --help                       Show this help message",
+        runner_cli::binary_name(),
+    );
+}
+
+fn run_wait_ready_cli(args: &[String]) -> Result<(), ControlError> {
+    let mut vm: Option<String> = None;
+    let mut timeout_secs = DEFAULT_WAIT_TIMEOUT_SECS;
+    let mut poll_ms = DEFAULT_WAIT_POLL_MS;
+    let mut state_dir: Option<PathBuf> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print_wait_ready_usage();
+                process::exit(0);
+            }
+            "--timeout" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--timeout requires a value".to_string())
+                })?;
+                timeout_secs = val.parse::<u64>().map_err(|_| {
+                    ControlError::InvalidArgument(format!("invalid --timeout value '{val}'"))
+                })?;
+            }
+            "--poll-ms" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--poll-ms requires a value".to_string())
+                })?;
+                poll_ms = val.parse::<u64>().map_err(|_| {
+                    ControlError::InvalidArgument(format!("invalid --poll-ms value '{val}'"))
+                })?;
+            }
+            "--state-dir" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--state-dir requires a value".to_string())
+                })?;
+                state_dir = Some(PathBuf::from(val));
+            }
+            other if !other.starts_with('-') && vm.is_none() => {
+                vm = Some(other.to_string());
+            }
+            other => {
+                return Err(ControlError::InvalidArgument(format!(
+                    "unknown option '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let vm_name = vm.ok_or_else(|| {
+        ControlError::InvalidArgument("missing required VM name: wait-ready <vm>".to_string())
+    })?;
+    let req = WaitReadyRequest {
+        vm: vm_name,
+        state_dir: state_dir.unwrap_or_else(default_state_dir),
+        timeout: Duration::from_secs(timeout_secs),
+        poll_interval: Duration::from_millis(poll_ms),
+    };
+    let ready = wait_ready(&req)?;
+    println!(
+        "VM '{}' ready on {}:{} ({}ms, banner={})",
+        ready.vm, ready.ssh_host, ready.ssh_port, ready.elapsed_ms, ready.banner
+    );
+    Ok(())
+}
+
+fn print_ssh_usage() {
+    println!(
+        "Usage: {} ssh <vm> [options]\n\n\
+         Options:\n  \
+           --user <user>                    Guest SSH username (default: {DEFAULT_SSH_USER})\n  \
+           --identity <key>                 Path to SSH private key (-i)\n  \
+           --timeout <secs>                 SSH ConnectTimeout in seconds (default: {DEFAULT_SSH_CONNECT_TIMEOUT_SECS})\n  \
+           --ssh-bin <path>                 Override ssh binary (default: {DEFAULT_SSH_BIN})\n  \
+           --state-dir <dir>                Override state directory\n  \
+           -h, --help                       Show this help message",
+        runner_cli::binary_name(),
+    );
+}
+
+fn run_ssh_cli(args: &[String]) -> Result<i32, ControlError> {
+    let mut vm: Option<String> = None;
+    let mut user = DEFAULT_SSH_USER.to_string();
+    let mut identity: Option<PathBuf> = None;
+    let mut timeout_secs = DEFAULT_SSH_CONNECT_TIMEOUT_SECS;
+    let mut ssh_bin = PathBuf::from(DEFAULT_SSH_BIN);
+    let mut state_dir: Option<PathBuf> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print_ssh_usage();
+                process::exit(0);
+            }
+            "--user" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--user requires a value".to_string())
+                })?;
+                user = val.clone();
+            }
+            "--identity" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--identity requires a value".to_string())
+                })?;
+                identity = Some(PathBuf::from(val));
+            }
+            "--timeout" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--timeout requires a value".to_string())
+                })?;
+                timeout_secs = val.parse::<u64>().map_err(|_| {
+                    ControlError::InvalidArgument(format!("invalid --timeout value '{val}'"))
+                })?;
+            }
+            "--ssh-bin" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--ssh-bin requires a value".to_string())
+                })?;
+                ssh_bin = PathBuf::from(val);
+            }
+            "--state-dir" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--state-dir requires a value".to_string())
+                })?;
+                state_dir = Some(PathBuf::from(val));
+            }
+            other if !other.starts_with('-') && vm.is_none() => {
+                vm = Some(other.to_string());
+            }
+            other => {
+                return Err(ControlError::InvalidArgument(format!(
+                    "unknown option '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let vm_name = vm.ok_or_else(|| {
+        ControlError::InvalidArgument("missing required VM name: ssh <vm>".to_string())
+    })?;
+    let req = SshRequest {
+        vm: vm_name,
+        user,
+        identity,
+        connect_timeout_secs: timeout_secs,
+        state_dir: state_dir.unwrap_or_else(default_state_dir),
+        ssh_bin,
+    };
+    run_ssh_session(&req)
+}
+
+fn print_exec_usage() {
+    println!(
+        "Usage: {} exec <vm> [options] -- <cmd...>\n\n\
+         Options:\n  \
+           --user <user>                    Guest SSH username (default: {DEFAULT_SSH_USER})\n  \
+           --identity <key>                 Path to SSH private key (-i)\n  \
+           --timeout <secs>                 SSH ConnectTimeout in seconds (default: {DEFAULT_SSH_CONNECT_TIMEOUT_SECS})\n  \
+           --probe-vsock                    Report optional vhost-vsock-pci status without altering SSH transport\n  \
+           --ssh-bin <path>                 Override ssh binary (default: {DEFAULT_SSH_BIN})\n  \
+           --state-dir <dir>                Override state directory\n  \
+           -h, --help                       Show this help message",
+        runner_cli::binary_name(),
+    );
+}
+
+fn run_exec_cli(args: &[String]) -> Result<i32, ControlError> {
+    let mut vm: Option<String> = None;
+    let mut user = DEFAULT_SSH_USER.to_string();
+    let mut identity: Option<PathBuf> = None;
+    let mut timeout_secs = DEFAULT_SSH_CONNECT_TIMEOUT_SECS;
+    let mut probe_vsock = false;
+    let mut ssh_bin = PathBuf::from(DEFAULT_SSH_BIN);
+    let mut state_dir: Option<PathBuf> = None;
+    let mut command: Vec<String> = Vec::new();
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print_exec_usage();
+                process::exit(0);
+            }
+            "--" => {
+                command.extend(args[idx + 1..].iter().cloned());
+                break;
+            }
+            "--user" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--user requires a value".to_string())
+                })?;
+                user = val.clone();
+            }
+            "--identity" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--identity requires a value".to_string())
+                })?;
+                identity = Some(PathBuf::from(val));
+            }
+            "--timeout" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--timeout requires a value".to_string())
+                })?;
+                timeout_secs = val.parse::<u64>().map_err(|_| {
+                    ControlError::InvalidArgument(format!("invalid --timeout value '{val}'"))
+                })?;
+            }
+            "--probe-vsock" => {
+                probe_vsock = true;
+            }
+            "--ssh-bin" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--ssh-bin requires a value".to_string())
+                })?;
+                ssh_bin = PathBuf::from(val);
+            }
+            "--state-dir" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--state-dir requires a value".to_string())
+                })?;
+                state_dir = Some(PathBuf::from(val));
+            }
+            other if !other.starts_with('-') && vm.is_none() => {
+                vm = Some(other.to_string());
+            }
+            other => {
+                return Err(ControlError::InvalidArgument(format!(
+                    "unknown option '{other}' (use `--` before remote command)"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let vm_name = vm.ok_or_else(|| {
+        ControlError::InvalidArgument(
+            "missing required VM name: exec <vm> [options] -- <cmd...>".to_string(),
+        )
+    })?;
+    let req = ExecRequest {
+        vm: vm_name,
+        user,
+        identity,
+        timeout_secs,
+        probe_vsock,
+        command,
+        state_dir: state_dir.unwrap_or_else(default_state_dir),
+        ssh_bin,
+    };
+
+    let result = exec_command(&req)?;
+    if let Some(vsock) = &result.vsock_probe {
+        eprintln!("[vsock-probe] {}", vsock.status);
+    }
+    if !result.stdout.is_empty() {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(result.stdout.as_bytes());
+        let _ = out.flush();
+    }
+    if !result.stderr.is_empty() {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(result.stderr.as_bytes());
+        let _ = err.flush();
+    }
+    Ok(result.exit_code)
+}
+
+fn print_logs_usage() {
+    println!(
+        "Usage: {} logs <vm> [options]\n\n\
+         Options:\n  \
+           --follow                         Stream new console.log output until VM stops\n  \
+           --json                           Emit structured JSON output with panic detection\n  \
+           --tail <n>                       Show only the last N lines\n  \
+           --state-dir <dir>                Override state directory\n  \
+           -h, --help                       Show this help message",
+        runner_cli::binary_name(),
+    );
+}
+
+fn run_logs_cli(args: &[String]) -> Result<(), ControlError> {
+    let mut vm: Option<String> = None;
+    let mut follow = false;
+    let mut json = false;
+    let mut tail: Option<usize> = None;
+    let mut state_dir: Option<PathBuf> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                print_logs_usage();
+                process::exit(0);
+            }
+            "--follow" => {
+                follow = true;
+            }
+            "--json" => {
+                json = true;
+            }
+            "--tail" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--tail requires a value".to_string())
+                })?;
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    ControlError::InvalidArgument(format!("invalid --tail value '{val}'"))
+                })?;
+                tail = Some(parsed);
+            }
+            "--state-dir" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    ControlError::InvalidArgument("--state-dir requires a value".to_string())
+                })?;
+                state_dir = Some(PathBuf::from(val));
+            }
+            other if !other.starts_with('-') && vm.is_none() => {
+                vm = Some(other.to_string());
+            }
+            other => {
+                return Err(ControlError::InvalidArgument(format!(
+                    "unknown option '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let vm_name = vm.ok_or_else(|| {
+        ControlError::InvalidArgument("missing required VM name: logs <vm>".to_string())
+    })?;
+    let mut req = LogsRequest::new(vm_name, state_dir.unwrap_or_else(default_state_dir));
+    req.follow = follow;
+    req.json = json;
+    req.tail = tail;
+
+    let mut stdout = io::stdout().lock();
+    let _ = follow_logs(&req, &mut stdout)?;
+    Ok(())
+}
+
+fn exit_code_from_i32(code: i32) -> ExitCode {
+    u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -649,6 +1031,34 @@ fn main() -> ExitCode {
             }
         },
         "destroy" => match run_destroy_cli(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "wait-ready" => match run_wait_ready_cli(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "ssh" => match run_ssh_cli(&args[1..]) {
+            Ok(code) => exit_code_from_i32(code),
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "exec" => match run_exec_cli(&args[1..]) {
+            Ok(code) => exit_code_from_i32(code),
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        "logs" => match run_logs_cli(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
