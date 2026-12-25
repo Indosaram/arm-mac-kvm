@@ -1040,6 +1040,7 @@ PY
   cargo_ver="$("${cli_bin}" exec "${kvm_vm}" --state-dir "${STATE_DIR}" -- sh -c 'cargo --version || true' | tr -d '\r\n')"
   bun_ver="$("${cli_bin}" exec "${kvm_vm}" --state-dir "${STATE_DIR}" -- sh -c 'bun --version || true' | tr -d '\r\n')"
   codesign_ok=0
+  # shellcheck disable=SC2016
   if "${cli_bin}" exec "${kvm_vm}" --state-dir "${STATE_DIR}" -- sh -c 'tmp=$(mktemp) && cp /bin/echo "$tmp" && codesign --force --sign - "$tmp" && rm -f "$tmp"' >/dev/null 2>&1; then
     codesign_ok=1
   fi
