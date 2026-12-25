@@ -89,6 +89,12 @@ jobs:
           fi
           echo "OK: Negative TCG-only gate exited with expected code 3"
 
+      - name: Gate 10 — installer, Tart prep & CI toolchain baking self-tests
+        run: |
+          bash scripts/test-install-host-stack.sh
+          bash scripts/test-prepare-macos-base-from-tart.sh
+          bash scripts/test-bake-ci-toolchains.sh
+
       - name: Emit Tier A report JSON (IS-5 kvm_verified=false)
         run: |
           mkdir -p out

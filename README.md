@@ -39,6 +39,16 @@ When `SHA256SUMS` is present in the source (or supplied via `--checksums <file>`
 - `arm-mac-kvm reset`: Stop and reset a VM instance back to its clean base/snapshot state.
 - `arm-mac-kvm gc [--prune]`: Inspect and reclaim stale VM overlays, logs, and orphaned state directories (`--prune` deletes eligible artifacts).
 
+## macOS 27.2 Base Image & Headless CI Provisioning
+
+- `scripts/prepare-macos-base-from-tart.sh`: Converts a Tart Virtualization.framework VM directory (such as macOS 27.2 Golden Gate `ghcr.io/cirruslabs/macos-golden-gate-base:latest`) into `arm-mac-kvm import`-ready artifacts — automatically extracting the 64-bit hex ECID, stripping the 16 KiB Virtualization.framework NVRAM header into `aux.img`, and converting macOS 27.2 Apple Sparse Image (`ASIF`) disks to `RAW` via `diskutil image create from --format RAW`.
+- `scripts/bake-ci-toolchains.sh`: Audits or installs headless macOS CI toolchains (`git`, `clang`, `rustc`/`cargo`, `zig`, `bun`) inside a running `arm-mac-kvm` VM over loopback SSH.
+
+## Follow-Up Work: Optional GUI / Virtual Display (`reims-vgpu`)
+
+- Headless ARM64 Linux KVM (`-display none`) is the primary production target for CI runners (minimizing overhead and crash surface on GPU-less ARM64 servers).
+- Optional GUI / Metal-backed display support on ARM64 Linux KVM (`reims-vgpu` `reims-graphics-pci` + Ambrosia Auxiliary KC kext injection over host Vulkan) is tracked as follow-up work; see `docs/gui-followup-roadmap.md`.
+
 ## Verification Matrix & Known Boundaries
 
 - **16 KiB ARM64 Linux KVM (Verified)**: End-to-end headless boot verified on a 16 KiB-page ARM64 Linux KVM host (`-accel kvm -cpu host`) running macOS Sequoia 15.7.7 (`24G720`) with clean QEMU stderr (`qemu.stderr.log = 0 bytes`).
