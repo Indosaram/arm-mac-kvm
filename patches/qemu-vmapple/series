@@ -2,3 +2,4 @@
 # Quilt-style patch series for headless QEMU vmapple patches.
 # Target: steelbrain/qemu-reims-vgpu @ 87675cca0fe8412549617413752bdc7743b39375 (steelbrain/reims-vgpu-v11.2.0)
 0001-vmapple-allow-kvm-kconfig.patch
+0002-kvm-arm-handle-nisv-writeback-mmio.patch

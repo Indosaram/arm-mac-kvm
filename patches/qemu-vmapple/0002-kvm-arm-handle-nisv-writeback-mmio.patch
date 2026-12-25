@@ -1,0 +1,278 @@
+From: arm-mac-kvm contributors <dev@arm-mac-kvm.local>
+Subject: [PATCH 2/2] hw/intc/arm_gicv3_kvm: wire MemoryRegionOps for KVM_EXIT_ARM_NISV writeback MMIO
+SPDX-License-Identifier: GPL-2.0-only
+Upstream-Target: steelbrain/qemu-reims-vgpu @ 87675cca0fe8412549617413752bdc7743b39375
+
+Under ARM64 KVM (`-accel kvm -cpu host`), macOS Sequoia XNU initializes the
+GICv3 redistributor using pre-indexed writeback stores such as
+`str w9, [x8, #0x80]!` (`0xb8080d09`) targeting `GICR_IGROUPR0`
+(`SGI_base + 0x80`). Because writeback instructions trap to EL2 with
+`ESR_EL2.ISV=0`, Linux KVM exits to QEMU with `KVM_EXIT_ARM_NISV` and QEMU's
+`kvm_arm_handle_dabt_nisv()` invokes `arm_emulate_isv0_mmio()` with
+`strict=true`.
+
+`hw/intc/arm_gicv3_kvm.c` previously passed `NULL` as `MemoryRegionOps` to
+`gicv3_init_irqs_and_mmio()`, leaving `iomem_dist` and `redist_regions[].iomem`
+backed by `unassigned_mem_ops`. Consequently, `address_space_write()` returned
+`MEMTX_DECODE_ERROR`, `arm_emulate_isv0_mmio()` failed, and KVM injected a
+fatal synchronous External Data Abort into EL1.
+
+Provide `kvm_arm_gicv3_ops` forwarding Distributor and Redistributor MMIO
+accesses (1/2/4/8-byte) to the in-kernel vGICv3 via
+`KVM_DEV_ARM_VGIC_GRP_DIST_REGS` / `KVM_DEV_ARM_VGIC_GRP_REDIST_REGS`, pausing
+other vCPUs transiently on `-EBUSY` so SMP guests complete safely. Normal
+ISV=1 GICv3 accesses continue to be handled entirely in-kernel by KVM.
+
+---
+
+diff --git a/hw/intc/arm_gicv3_kvm.c b/hw/intc/arm_gicv3_kvm.c
+index fddeefa..c57e617 100644
+--- a/hw/intc/arm_gicv3_kvm.c
++++ b/hw/intc/arm_gicv3_kvm.c
+@@ -25,6 +25,7 @@
+ #include "hw/arm/virt.h"
+ #include "qemu/error-report.h"
+ #include "qemu/module.h"
++#include "system/cpus.h"
+ #include "system/kvm.h"
+ #include "system/runstate.h"
+ #include "kvm_arm.h"
+@@ -783,6 +784,229 @@ static int kvm_arm_gicv3_notifier(NotifierWithReturn *notifier,
+     return 0;
+ }
+ 
++static int kvm_vgic_device_access(int dev_fd, int group, uint64_t attr,
++                                  uint32_t *val, bool write)
++{
++    int ret = kvm_device_access(dev_fd, group, attr, val, write, NULL);
++
++    if (ret == -EBUSY) {
++        /*
++         * Linux KVM's vGICv3 device-attr ioctl calls lock_all_vcpus() and
++         * returns -EBUSY if any other vCPU is currently in KVM_RUN. Pause
++         * all vCPUs momentarily so NISV-emulated GICD/GICR accesses succeed
++         * on SMP guests.
++         */
++        pause_all_vcpus();
++        ret = kvm_device_access(dev_fd, group, attr, val, write, NULL);
++        resume_all_vcpus();
++    }
++    return ret;
++}
++
++static MemTxResult kvm_arm_gicv3_mmio_read(int dev_fd, int group,
++                                           uint64_t typer, hwaddr offset,
++                                           uint64_t *data, unsigned size)
++{
++    uint32_t lo = 0;
++    uint32_t hi = 0;
++
++    switch (size) {
++    case 1:
++    case 2: {
++        uint32_t aligned;
++        unsigned shift;
++        uint32_t mask;
++
++        if (offset & (size - 1)) {
++            return MEMTX_ERROR;
++        }
++        aligned = (uint32_t)(offset & ~3ULL);
++        shift = (unsigned)((offset & 3) * 8);
++        mask = (size == 1) ? 0xffU : 0xffffU;
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR(aligned, typer),
++                                   &lo, false) < 0) {
++            return MEMTX_ERROR;
++        }
++        *data = (lo >> shift) & mask;
++        return MEMTX_OK;
++    }
++    case 4:
++        if (offset & 3) {
++            return MEMTX_ERROR;
++        }
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR((uint32_t)offset, typer),
++                                   &lo, false) < 0) {
++            return MEMTX_ERROR;
++        }
++        *data = lo;
++        return MEMTX_OK;
++    case 8:
++        if (offset & 7) {
++            return MEMTX_ERROR;
++        }
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR((uint32_t)offset, typer),
++                                   &lo, false) < 0 ||
++            kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR((uint32_t)(offset + 4), typer),
++                                   &hi, false) < 0) {
++            return MEMTX_ERROR;
++        }
++        *data = ((uint64_t)hi << 32) | lo;
++        return MEMTX_OK;
++    default:
++        return MEMTX_ERROR;
++    }
++}
++
++static MemTxResult kvm_arm_gicv3_mmio_write(int dev_fd, int group,
++                                            uint64_t typer, hwaddr offset,
++                                            uint64_t data, unsigned size)
++{
++    uint32_t lo;
++    uint32_t hi;
++
++    switch (size) {
++    case 1:
++    case 2: {
++        uint32_t aligned;
++        unsigned shift;
++        uint32_t mask;
++
++        if (offset & (size - 1)) {
++            return MEMTX_ERROR;
++        }
++        aligned = (uint32_t)(offset & ~3ULL);
++        shift = (unsigned)((offset & 3) * 8);
++        mask = (size == 1) ? 0xffU : 0xffffU;
++        lo = 0;
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR(aligned, typer),
++                                   &lo, false) < 0) {
++            return MEMTX_ERROR;
++        }
++        lo = (lo & ~(mask << shift)) | (((uint32_t)data & mask) << shift);
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR(aligned, typer),
++                                   &lo, true) < 0) {
++            return MEMTX_ERROR;
++        }
++        return MEMTX_OK;
++    }
++    case 4:
++        if (offset & 3) {
++            return MEMTX_ERROR;
++        }
++        lo = (uint32_t)data;
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR((uint32_t)offset, typer),
++                                   &lo, true) < 0) {
++            return MEMTX_ERROR;
++        }
++        return MEMTX_OK;
++    case 8:
++        if (offset & 7) {
++            return MEMTX_ERROR;
++        }
++        lo = (uint32_t)data;
++        hi = (uint32_t)(data >> 32);
++        if (kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR((uint32_t)offset, typer),
++                                   &lo, true) < 0 ||
++            kvm_vgic_device_access(dev_fd, group,
++                                   KVM_VGIC_ATTR((uint32_t)(offset + 4), typer),
++                                   &hi, true) < 0) {
++            return MEMTX_ERROR;
++        }
++        return MEMTX_OK;
++    default:
++        return MEMTX_ERROR;
++    }
++}
++
++static MemTxResult kvm_arm_gicv3_dist_read(void *opaque, hwaddr addr,
++                                           uint64_t *data, unsigned size,
++                                           MemTxAttrs attrs)
++{
++    GICv3State *s = opaque;
++
++    if (s->dev_fd < 0) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return kvm_arm_gicv3_mmio_read(s->dev_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
++                                   0, addr, data, size);
++}
++
++static MemTxResult kvm_arm_gicv3_dist_write(void *opaque, hwaddr addr,
++                                            uint64_t data, unsigned size,
++                                            MemTxAttrs attrs)
++{
++    GICv3State *s = opaque;
++
++    if (s->dev_fd < 0) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return kvm_arm_gicv3_mmio_write(s->dev_fd, KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
++                                    0, addr, data, size);
++}
++
++static MemTxResult kvm_arm_gicv3_redist_read(void *opaque, hwaddr addr,
++                                             uint64_t *data, unsigned size,
++                                             MemTxAttrs attrs)
++{
++    GICv3RedistRegion *region = opaque;
++    GICv3State *s = region->gic;
++    uint32_t rsize = (uint32_t)gicv3_redist_size(s);
++    uint32_t cpu = region->cpuidx + (uint32_t)(addr / rsize);
++    hwaddr offset = addr % rsize;
++
++    if (s->dev_fd < 0 || cpu >= s->num_cpu) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return kvm_arm_gicv3_mmio_read(s->dev_fd, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
++                                   s->cpu[cpu].gicr_typer, offset, data, size);
++}
++
++static MemTxResult kvm_arm_gicv3_redist_write(void *opaque, hwaddr addr,
++                                              uint64_t data, unsigned size,
++                                              MemTxAttrs attrs)
++{
++    GICv3RedistRegion *region = opaque;
++    GICv3State *s = region->gic;
++    uint32_t rsize = (uint32_t)gicv3_redist_size(s);
++    uint32_t cpu = region->cpuidx + (uint32_t)(addr / rsize);
++    hwaddr offset = addr % rsize;
++
++    if (s->dev_fd < 0 || cpu >= s->num_cpu) {
++        return MEMTX_DECODE_ERROR;
++    }
++    return kvm_arm_gicv3_mmio_write(s->dev_fd, KVM_DEV_ARM_VGIC_GRP_REDIST_REGS,
++                                    s->cpu[cpu].gicr_typer, offset, data, size);
++}
++
++static const MemoryRegionOps kvm_arm_gicv3_ops[] = {
++    {
++        .read_with_attrs = kvm_arm_gicv3_dist_read,
++        .write_with_attrs = kvm_arm_gicv3_dist_write,
++        .endianness = DEVICE_LITTLE_ENDIAN,
++        .valid.min_access_size = 1,
++        .valid.max_access_size = 8,
++        .impl.min_access_size = 1,
++        .impl.max_access_size = 8,
++    },
++    {
++        .read_with_attrs = kvm_arm_gicv3_redist_read,
++        .write_with_attrs = kvm_arm_gicv3_redist_write,
++        .endianness = DEVICE_LITTLE_ENDIAN,
++        .valid.min_access_size = 1,
++        .valid.max_access_size = 8,
++        .impl.min_access_size = 1,
++        .impl.max_access_size = 8,
++    },
++};
++
+ static void kvm_arm_gicv3_realize(DeviceState *dev, Error **errp)
+ {
+     GICv3State *s = KVM_ARM_GICV3(dev);
+@@ -819,7 +1043,7 @@ static void kvm_arm_gicv3_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
+-    gicv3_init_irqs_and_mmio(s, kvm_arm_gicv3_set_irq, NULL);
++    gicv3_init_irqs_and_mmio(s, kvm_arm_gicv3_set_irq, kvm_arm_gicv3_ops);
+ 
+     for (i = 0; i < s->num_cpu; i++) {
+         ARMCPU *cpu = ARM_CPU(qemu_get_cpu(i));
