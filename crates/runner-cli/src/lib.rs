@@ -4,7 +4,9 @@
 
 pub mod ambrosia;
 pub mod import;
+pub mod lifecycle;
 pub mod provision;
+pub mod qemu;
 pub mod restore;
 pub mod timer;
 
