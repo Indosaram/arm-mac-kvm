@@ -35,8 +35,8 @@ use host_doctor::{
 use crate::ambrosia::{AmbrosiaBundle, AmbrosiaBundleConfig, AmbrosiaError};
 use crate::import::validate_image_name;
 use crate::qemu::{
-    Accel, DEFAULT_QEMU_BIN, DEFAULT_QEMU_IMG_BIN, DEFAULT_VSOCK_GUEST_CID, LOOPBACK_IPV4,
-    QemuArgError, QemuLaunchConfig, build_qemu_args,
+    Accel, DEFAULT_AMBROSIA_BIOS, DEFAULT_QEMU_BIN, DEFAULT_QEMU_IMG_BIN, DEFAULT_VSOCK_GUEST_CID,
+    LOOPBACK_IPV4, QemuArgError, QemuLaunchConfig, build_qemu_args,
 };
 use crate::restore::XlateMode;
 use crate::timer::APPLE_SILICON_FREQ_HZ;
@@ -276,6 +276,9 @@ pub struct UpRequest {
     pub qemu_bin: PathBuf,
     /// Path or executable name of `qemu-img`.
     pub qemu_img_bin: PathBuf,
+    /// Optional explicit path to Ambrosia firmware binary (`-bios <path>`).
+    /// When `None`, auto-resolves `ambrosia.bin` from `ARM_MAC_KVM_BIOS`, host-stack, or assets.
+    pub bios_path: Option<PathBuf>,
     /// Optional override for host `CNTFRQ_EL0` frequency in Hz.
     pub host_cntfrq_hz: Option<u64>,
 }
@@ -296,9 +299,118 @@ impl UpRequest {
             state_dir,
             qemu_bin: PathBuf::from(DEFAULT_QEMU_BIN),
             qemu_img_bin: PathBuf::from(DEFAULT_QEMU_IMG_BIN),
+            bios_path: None,
             host_cntfrq_hz: None,
         }
     }
+}
+
+/// Resolves the Ambrosia firmware (`ambrosia.bin`) path for `-bios`.
+///
+/// Precedence:
+/// 1. Explicit `bios_path` (`--bios <path>`).
+/// 2. `ARM_MAC_KVM_BIOS` environment variable (when non-empty).
+/// 3. Host-stack sibling `<prefix>/ambrosia/ambrosia.bin` derived from
+///    `<prefix>/qemu/bin/qemu-system-aarch64`.
+/// 4. `<state_dir>/ambrosia/ambrosia.bin` or `<state_dir>/assets/ambrosia.bin`.
+/// 5. `$HOME/host-stack/ambrosia/ambrosia.bin`.
+/// 6. Fallback filename [`DEFAULT_AMBROSIA_BIOS`] (`ambrosia.bin`).
+#[must_use]
+pub fn resolve_ambrosia_bios_path(
+    explicit: Option<&Path>,
+    qemu_bin: &Path,
+    state_dir: &Path,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+
+    if let Ok(env_bios) = std::env::var("ARM_MAC_KVM_BIOS") {
+        let trimmed = env_bios.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    // Check host-stack layout: <root>/qemu/bin/qemu-system-aarch64 -> <root>/ambrosia/ambrosia.bin
+    if let Some(bin_dir) = qemu_bin.parent()
+        && let Some(qemu_dir) = bin_dir.parent()
+        && let Some(stack_root) = qemu_dir.parent()
+    {
+        let candidate = stack_root.join("ambrosia").join(DEFAULT_AMBROSIA_BIOS);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    for candidate in [
+        state_dir.join("ambrosia").join(DEFAULT_AMBROSIA_BIOS),
+        state_dir.join("assets").join(DEFAULT_AMBROSIA_BIOS),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let candidate = PathBuf::from(home)
+            .join("host-stack")
+            .join("ambrosia")
+            .join(DEFAULT_AMBROSIA_BIOS);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    PathBuf::from(DEFAULT_AMBROSIA_BIOS)
+}
+
+/// Builds the exact QEMU launch argument vector for `arm-mac-kvm up --dry-run`
+/// without creating instance directories, CoW overlays, or spawning QEMU.
+///
+/// # Errors
+/// Returns [`LifecycleError`] if request validation, base image lookup, or QEMU
+/// argument validation fails.
+pub fn plan_qemu_launch_args(req: &UpRequest) -> Result<Vec<String>, LifecycleError> {
+    let vm_name = validate_image_name(&req.name)
+        .map_err(|_| LifecycleError::InvalidVmName(req.name.clone()))?;
+    if req.cpus == 0 {
+        return Err(LifecycleError::QemuArgs(QemuArgError::InvalidCpus(0)));
+    }
+    if req.mem_gb == 0 {
+        return Err(LifecycleError::QemuArgs(QemuArgError::InvalidMemoryGb(0)));
+    }
+    if req.ssh_port == Some(0) {
+        return Err(LifecycleError::QemuArgs(QemuArgError::InvalidSshPort(0)));
+    }
+
+    let base = load_base_image(&req.state_dir, &req.image)?;
+    let instance_dir = req.state_dir.join("instances").join(&vm_name);
+    let overlay_disk = instance_dir.join("overlay.qcow2");
+    let aux_image = instance_dir.join("aux.img");
+    let ambrosia_firmware =
+        resolve_ambrosia_bios_path(req.bios_path.as_deref(), &req.qemu_bin, &req.state_dir);
+    let ssh_port = req.ssh_port.unwrap_or(2222);
+
+    let qemu_cfg = QemuLaunchConfig {
+        instance_name: vm_name,
+        instance_dir,
+        root_disk_overlay: overlay_disk,
+        aux_image,
+        ambrosia_firmware,
+        cpus: req.cpus,
+        mem_gb: req.mem_gb,
+        accel: req.accel,
+        ssh_bind_host: LOOPBACK_IPV4.to_string(),
+        ssh_port,
+        ecid: base.ecid,
+        probe_vsock: req.probe_vsock,
+        vsock_guest_cid: DEFAULT_VSOCK_GUEST_CID,
+    };
+
+    build_qemu_args(&qemu_cfg).map_err(LifecycleError::QemuArgs)
 }
 
 /// Parsed read-only base image descriptor loaded from `<state_dir>/images/<image>/`.
@@ -786,12 +898,14 @@ pub fn up_instance_with_report(
     }
 
     // 7. Build verified headless QEMU arguments.
+    let ambrosia_firmware =
+        resolve_ambrosia_bios_path(req.bios_path.as_deref(), &req.qemu_bin, &req.state_dir);
     let qemu_cfg = QemuLaunchConfig {
         instance_name: record.name.clone(),
         instance_dir: instance_dir.clone(),
         root_disk_overlay: overlay_disk,
         aux_image,
-        ambrosia_config,
+        ambrosia_firmware,
         cpus: req.cpus,
         mem_gb: req.mem_gb,
         accel: req.accel,

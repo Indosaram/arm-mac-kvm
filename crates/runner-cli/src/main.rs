@@ -18,7 +18,7 @@ use runner_cli::import::{
 };
 use runner_cli::lifecycle::{
     DEFAULT_CPUS, DEFAULT_MEM_GB, DestroyRequest, LifecycleError, UpRequest, destroy_instance,
-    format_status_json, format_status_table, list_instances, up_instance,
+    format_status_json, format_status_table, list_instances, plan_qemu_launch_args, up_instance,
 };
 use runner_cli::qemu::{Accel, DEFAULT_QEMU_BIN, DEFAULT_QEMU_IMG_BIN};
 use runner_cli::restore::{
@@ -347,6 +347,8 @@ fn print_up_usage() {
            --state-dir <dir>                Override state directory\n  \
            --qemu-bin <path>                Override QEMU binary (default: {DEFAULT_QEMU_BIN})\n  \
            --qemu-img-bin <path>            Override qemu-img binary (default: {DEFAULT_QEMU_IMG_BIN})\n  \
+           --bios <path>                    Path to Ambrosia firmware binary (default: auto-resolved ambrosia.bin)\n  \
+           --dry-run                        Print the resolved QEMU launch command without starting the VM\n  \
            -h, --help                       Show this help message",
         runner_cli::binary_name(),
     );
@@ -364,6 +366,8 @@ fn run_up_cli(args: &[String]) -> Result<(), LifecycleError> {
     let mut state_dir: Option<PathBuf> = None;
     let mut qemu_bin = PathBuf::from(DEFAULT_QEMU_BIN);
     let mut qemu_img_bin = PathBuf::from(DEFAULT_QEMU_IMG_BIN);
+    let mut bios_path: Option<PathBuf> = None;
+    let mut dry_run = false;
 
     let mut idx = 0;
     while idx < args.len() {
@@ -453,6 +457,16 @@ fn run_up_cli(args: &[String]) -> Result<(), LifecycleError> {
                 })?;
                 qemu_img_bin = PathBuf::from(val);
             }
+            "--bios" => {
+                idx += 1;
+                let val = args.get(idx).ok_or_else(|| {
+                    LifecycleError::InvalidArgument("--bios requires a value".to_string())
+                })?;
+                bios_path = Some(PathBuf::from(val));
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
             other => {
                 return Err(LifecycleError::InvalidArgument(format!(
                     "unknown option '{other}'"
@@ -478,8 +492,15 @@ fn run_up_cli(args: &[String]) -> Result<(), LifecycleError> {
         state_dir: state_dir.unwrap_or_else(default_state_dir),
         qemu_bin,
         qemu_img_bin,
+        bios_path,
         host_cntfrq_hz: None,
     };
+
+    if dry_run {
+        let qemu_args = plan_qemu_launch_args(&req)?;
+        println!("{} {}", req.qemu_bin.display(), qemu_args.join(" "));
+        return Ok(());
+    }
 
     let launched = up_instance(&req)?;
     println!(

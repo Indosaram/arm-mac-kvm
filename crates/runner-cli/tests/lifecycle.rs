@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use host_doctor::{CpuInfo, HostProbe, REQUIRED_PAGE_SIZE_BYTES};
 use runner_cli::lifecycle::{
     DestroyRequest, InstanceState, LifecycleError, UpRequest, destroy_instance, format_status_json,
-    format_status_table, is_pid_alive, list_instances, up_instance_with_probe,
+    format_status_table, is_pid_alive, list_instances, plan_qemu_launch_args,
+    resolve_ambrosia_bios_path, up_instance_with_probe,
 };
 use runner_cli::qemu::Accel;
 
@@ -277,6 +278,18 @@ fn test_cow_up_status_destroy_lifecycle() {
     assert!(up.record.ambrosia_config.is_file());
     assert!(up.record.instance_dir.join("qemu.pid").is_file());
     assert!(is_pid_alive(pid), "mock QEMU process {pid} must be alive");
+    assert!(
+        up.qemu_args
+            .windows(2)
+            .any(|w| w[0] == "-machine" && w[1] == "vmapple,uuid=0x0123456789abcdef")
+    );
+    assert!(up.qemu_args.iter().any(|a| a == "-nodefaults"));
+    assert!(up.qemu_args.iter().any(|a| a == "-bios"));
+    assert!(
+        up.qemu_args
+            .iter()
+            .any(|a| a == "virtio-net-pci,netdev=net0,romfile=")
+    );
 
     // Verify status lists the live instance with 127.0.0.1 SSH binding.
     let statuses = list_instances(&state_dir).expect("list_instances");
@@ -432,6 +445,62 @@ fn test_up_blocks_on_4k_host_in_kvm_mode() {
     );
 
     // Cleanup temp directory.
+    for p in [&base_disk, &base_aux, &base_meta] {
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn test_plan_qemu_launch_args_and_host_stack_bios_resolution() {
+    let root = unique_temp_dir("dry-run-bios");
+    let state_dir = root.join("state");
+    let host_stack = root.join("host-stack");
+    let qemu_bin = host_stack.join("qemu/bin/qemu-system-aarch64");
+    let ambrosia_bin = host_stack.join("ambrosia/ambrosia.bin");
+    fs::create_dir_all(qemu_bin.parent().expect("qemu bin parent")).expect("create qemu bin dir");
+    fs::create_dir_all(ambrosia_bin.parent().expect("ambrosia parent"))
+        .expect("create ambrosia dir");
+    fs::write(&qemu_bin, b"").expect("create dummy qemu bin");
+    fs::write(&ambrosia_bin, b"AMBROSIA").expect("create dummy ambrosia.bin");
+
+    let (base_disk, base_aux, base_meta) =
+        create_readonly_base_image(&state_dir, "macos-15.7.7-base");
+
+    // Auto-resolution finds <host-stack>/ambrosia/ambrosia.bin from <host-stack>/qemu/bin/qemu-system-aarch64.
+    let resolved = resolve_ambrosia_bios_path(None, &qemu_bin, &state_dir);
+    assert_eq!(resolved, ambrosia_bin);
+
+    // Dry-run planning builds exact TCG args without creating an instance directory.
+    let mut req = UpRequest::new("macos-15.7.7-base", "dryrun-01", state_dir.clone());
+    req.cpus = 4;
+    req.mem_gb = 4;
+    req.accel = Accel::Tcg;
+    req.ssh_port = Some(22222);
+    req.qemu_bin = qemu_bin;
+
+    let args = plan_qemu_launch_args(&req).expect("plan_qemu_launch_args must succeed");
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-machine" && w[1] == "vmapple,uuid=0x0123456789abcdef")
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-cpu" && w[1] == "max,sme=off")
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-bios" && w[1] == ambrosia_bin.to_string_lossy())
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-netdev" && w[1] == "user,id=net0,hostfwd=tcp:127.0.0.1:22222-:22")
+    );
+    assert!(
+        !state_dir.join("instances").join("dryrun-01").exists(),
+        "dry-run must not create instance directory"
+    );
+
     for p in [&base_disk, &base_aux, &base_meta] {
         let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
     }

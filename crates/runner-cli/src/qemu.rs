@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Verified headless `qemu-system-aarch64 -M vmapple` argument builder.
+//! Verified headless `qemu-system-aarch64 -machine vmapple` argument builder.
 //!
-//! Enforces the headless server invariants for `arm-mac-kvm`:
-//! - Always passes `-display none`, `-serial file:<instance_dir>/console.log`,
+//! Enforces the headless server invariants for `arm-mac-kvm` (QEMU 11.2.0 + Ambrosia 0.1.5):
+//! - Uses `-machine vmapple,uuid=<ecid>` (or `-machine vmapple` when ECID is absent).
+//! - Uses `-accel kvm -cpu host` for KVM and `-accel tcg -cpu max,sme=off` for TCG.
+//! - Always passes `-display none -nodefaults`, `-serial file:<instance_dir>/console.log`,
 //!   and `-monitor unix:<instance_dir>/qmp.sock,server,nowait`.
 //! - Explicitly omits `-nographic` to avoid QEMU's `mon:stdio` conflict.
-//! - Wires required Apple `vmapple` devices (`vmapple-cfg`, `vmapple-aes`,
-//!   `vmapple-bdif`, and `vmapple-virtio-blk-pci` root/aux drives).
-//! - Restricts `virtio-net-pci` user-mode SSH port forwarding strictly to
+//! - Loads Ambrosia firmware via `-bios <ambrosia_firmware>` and wires both pflash
+//!   and `vmapple-virtio-blk-pci` (`aux` and `root`) drives with `file.locking=off`.
+//! - Restricts `virtio-net-pci` (`romfile=`) user-mode SSH port forwarding strictly to
 //!   loopback `127.0.0.1:<ssh_port>` (never `0.0.0.0`).
 //! - Emits `vhost-vsock-pci` only when `probe_vsock` is explicitly enabled.
 //! - Emits zero `reims-vgpu`, `mac-pvg`, or Vulkan flags.
@@ -22,6 +24,9 @@ pub const DEFAULT_QEMU_BIN: &str = "qemu-system-aarch64";
 /// Default `qemu-img` executable name resolved via `PATH`.
 pub const DEFAULT_QEMU_IMG_BIN: &str = "qemu-img";
 
+/// Default Ambrosia firmware filename when no host-stack path is resolved.
+pub const DEFAULT_AMBROSIA_BIOS: &str = "ambrosia.bin";
+
 /// Required loopback IPv4 bind address for user-mode SSH forwarding.
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
 
@@ -33,7 +38,7 @@ pub const DEFAULT_VSOCK_GUEST_CID: u32 = 3;
 pub enum Accel {
     /// Hardware-assisted ARM64 Linux KVM (`-accel kvm -cpu host`).
     Kvm,
-    /// Software emulation fallback (`-accel tcg -cpu max`).
+    /// Software emulation fallback (`-accel tcg -cpu max,sme=off`).
     Tcg,
 }
 
@@ -126,7 +131,7 @@ impl fmt::Display for QemuArgError {
 
 impl std::error::Error for QemuArgError {}
 
-/// Complete launch specification for headless `qemu-system-aarch64 -M vmapple`.
+/// Complete launch specification for headless `qemu-system-aarch64 -machine vmapple`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QemuLaunchConfig {
     /// Safe VM instance name passed to `-name`.
@@ -135,10 +140,10 @@ pub struct QemuLaunchConfig {
     pub instance_dir: PathBuf,
     /// Ephemeral CoW `qcow2` overlay disk path.
     pub root_disk_overlay: PathBuf,
-    /// Ephemeral CoW `aux.img` path wired to `vmapple-bdif` and aux `virtio-blk`.
+    /// Ephemeral CoW `aux.img` path wired to pflash and aux `vmapple-virtio-blk-pci`.
     pub aux_image: PathBuf,
-    /// Generated `ambrosia-config.toml` path wired to `vmapple-cfg`.
-    pub ambrosia_config: PathBuf,
+    /// Path to Ambrosia firmware binary passed to `-bios <path>`.
+    pub ambrosia_firmware: PathBuf,
     /// Number of guest vCPUs (`-smp <cpus>`).
     pub cpus: u32,
     /// Guest RAM in GiB (`-m <mem_gb>G`).
@@ -149,7 +154,7 @@ pub struct QemuLaunchConfig {
     pub ssh_bind_host: String,
     /// Host TCP port forwarded to guest port `22`.
     pub ssh_port: u16,
-    /// Optional canonical ECID string recorded in `vmapple-cfg`.
+    /// Optional canonical ECID string passed via `-machine vmapple,uuid=<ecid>`.
     pub ecid: Option<String>,
     /// When `true`, attaches optional `vhost-vsock-pci` device for diagnostics.
     pub probe_vsock: bool,
@@ -209,7 +214,7 @@ pub fn validate_qemu_config(cfg: &QemuLaunchConfig) -> Result<(), QemuArgError> 
     validate_qemu_path("instance_dir", &cfg.instance_dir)?;
     validate_qemu_path("root_disk_overlay", &cfg.root_disk_overlay)?;
     validate_qemu_path("aux_image", &cfg.aux_image)?;
-    validate_qemu_path("ambrosia_config", &cfg.ambrosia_config)?;
+    validate_qemu_path("ambrosia_firmware", &cfg.ambrosia_firmware)?;
 
     Ok(())
 }
@@ -237,15 +242,17 @@ fn validate_qemu_path(field: &'static str, path: &Path) -> Result<String, QemuAr
     Ok(text.to_string())
 }
 
-/// Builds verified headless `qemu-system-aarch64` arguments for `-M vmapple`.
+/// Builds verified headless `qemu-system-aarch64` arguments for QEMU 11.2.0 `-machine vmapple`.
 ///
 /// Guarantees:
-/// - `-display none`, `-serial file:<instance_dir>/console.log`, and
+/// - `-machine vmapple,uuid=<ecid>` (or `-machine vmapple` when `cfg.ecid` is absent).
+/// - `-accel kvm -cpu host` for KVM and `-accel tcg -cpu max,sme=off` for TCG.
+/// - `-display none -nodefaults`, `-serial file:<instance_dir>/console.log`, and
 ///   `-monitor unix:<instance_dir>/qmp.sock,server,nowait`.
 /// - Explicitly omits `-nographic` to prevent `mon:stdio` conflict.
-/// - Wires `vmapple-cfg`, `vmapple-aes`, `vmapple-bdif`, and Apple
-///   `vmapple-virtio-blk-pci` root/aux devices.
-/// - Restricts `virtio-net-pci` `hostfwd` strictly to `127.0.0.1:<port>-:22`.
+/// - Passes `-bios <ambrosia_firmware>`, pflash drives (`aux` raw + `root` qcow2 readonly),
+///   and `vmapple-virtio-blk-pci` (`aux` and `root`) drives with `file.locking=off`.
+/// - Restricts `virtio-net-pci` (`romfile=`) `hostfwd` strictly to `127.0.0.1:<port>-:22`.
 /// - Emits `vhost-vsock-pci` only when `cfg.probe_vsock` is `true`.
 /// - Emits zero `reims-vgpu`, `mac-pvg`, or Vulkan flags.
 ///
@@ -258,16 +265,22 @@ pub fn build_qemu_args(cfg: &QemuLaunchConfig) -> Result<Vec<String>, QemuArgErr
     let qmp_sock = validate_qemu_path("qmp_socket", &cfg.qmp_socket_path())?;
     let root_overlay = validate_qemu_path("root_disk_overlay", &cfg.root_disk_overlay)?;
     let aux_image = validate_qemu_path("aux_image", &cfg.aux_image)?;
-    let ambrosia_cfg = validate_qemu_path("ambrosia_config", &cfg.ambrosia_config)?;
+    let ambrosia_firmware = validate_qemu_path("ambrosia_firmware", &cfg.ambrosia_firmware)?;
 
-    let mut args = Vec::with_capacity(32);
+    let mut args = Vec::with_capacity(40);
 
-    // Instance identity and Apple vmapple machine type.
+    // Instance identity and Apple vmapple machine type (QEMU 11.2.0).
     args.push("-name".to_string());
     args.push(cfg.instance_name.clone());
 
-    args.push("-M".to_string());
-    args.push("vmapple".to_string());
+    let machine = match cfg.ecid.as_deref().map(str::trim).filter(|s| {
+        !s.is_empty() && !s.contains(',') && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        Some(ecid) => format!("vmapple,uuid={ecid}"),
+        None => "vmapple".to_string(),
+    };
+    args.push("-machine".to_string());
+    args.push(machine);
 
     // Accelerator and CPU model.
     match cfg.accel {
@@ -281,7 +294,7 @@ pub fn build_qemu_args(cfg: &QemuLaunchConfig) -> Result<Vec<String>, QemuArgErr
             args.push("-accel".to_string());
             args.push("tcg".to_string());
             args.push("-cpu".to_string());
-            args.push("max".to_string());
+            args.push("max,sme=off".to_string());
         }
     }
 
@@ -292,10 +305,12 @@ pub fn build_qemu_args(cfg: &QemuLaunchConfig) -> Result<Vec<String>, QemuArgErr
     args.push("-m".to_string());
     args.push(format!("{}G", cfg.mem_gb));
 
-    // Strictly headless display + file-backed PL011 serial + Unix monitor socket.
+    // Strictly headless display + no defaults + file-backed PL011 serial + Unix monitor socket.
     // Intentionally omits `-nographic` to avoid QEMU's `mon:stdio` conflict.
     args.push("-display".to_string());
     args.push("none".to_string());
+
+    args.push("-nodefaults".to_string());
 
     args.push("-serial".to_string());
     args.push(format!("file:{console_log}"));
@@ -303,38 +318,38 @@ pub fn build_qemu_args(cfg: &QemuLaunchConfig) -> Result<Vec<String>, QemuArgErr
     args.push("-monitor".to_string());
     args.push(format!("unix:{qmp_sock},server,nowait"));
 
-    // Required Apple vmapple platform devices (zero GPU / zero Vulkan).
-    let mut cfg_dev = format!("vmapple-cfg,serial=arm-mac-kvm,ambrosia-config={ambrosia_cfg}");
-    if let Some(ecid) = cfg
-        .ecid
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains(','))
-    {
-        cfg_dev.push_str(&format!(",ecid={ecid}"));
-    }
-    args.push("-device".to_string());
-    args.push(cfg_dev);
+    // Ambrosia 0.1.5 firmware image.
+    args.push("-bios".to_string());
+    args.push(ambrosia_firmware);
 
-    args.push("-device".to_string());
-    args.push("vmapple-aes".to_string());
-
-    // Auxiliary storage wired to both vmapple-bdif and Apple virtio-blk aux variant.
+    // pflash drives required by Ambrosia 0.1.5 + QEMU 11.2.0 vmapple.
     args.push("-drive".to_string());
-    args.push(format!("file={aux_image},if=none,id=aux,format=raw"));
+    args.push(format!(
+        "file={aux_image},if=pflash,format=raw,file.locking=off"
+    ));
 
-    args.push("-device".to_string());
-    args.push("vmapple-bdif,drive=aux".to_string());
-
-    // Ephemeral CoW qcow2 root disk overlay.
     args.push("-drive".to_string());
-    args.push(format!("file={root_overlay},if=none,id=root,format=qcow2"));
+    args.push(format!(
+        "file={root_overlay},if=pflash,format=qcow2,readonly=on,file.locking=off"
+    ));
 
-    args.push("-device".to_string());
-    args.push("vmapple-virtio-blk-pci,drive=root,variant=root".to_string());
+    // Auxiliary storage wired to Apple virtio-blk aux variant.
+    args.push("-drive".to_string());
+    args.push(format!(
+        "file={aux_image},if=none,id=aux,format=raw,file.locking=off"
+    ));
 
     args.push("-device".to_string());
     args.push("vmapple-virtio-blk-pci,drive=aux,variant=aux".to_string());
+
+    // Ephemeral CoW qcow2 root disk overlay wired to Apple virtio-blk root variant.
+    args.push("-drive".to_string());
+    args.push(format!(
+        "file={root_overlay},if=none,id=root,format=qcow2,file.locking=off"
+    ));
+
+    args.push("-device".to_string());
+    args.push("vmapple-virtio-blk-pci,drive=root,variant=root".to_string());
 
     // Loopback-only user-mode networking for SSH control plane.
     args.push("-netdev".to_string());
@@ -344,7 +359,7 @@ pub fn build_qemu_args(cfg: &QemuLaunchConfig) -> Result<Vec<String>, QemuArgErr
     ));
 
     args.push("-device".to_string());
-    args.push("virtio-net-pci,netdev=net0".to_string());
+    args.push("virtio-net-pci,netdev=net0,romfile=".to_string());
 
     // Optional vsock diagnostic probe device.
     if cfg.probe_vsock {
