@@ -4,3 +4,4 @@
 0001-vmapple-decouple-reims-vgpu-vulkan-headless.patch
 0002-vmapple-enable-kvm-accel-host-cpu-mmap.patch
 0003-vmapple-optional-vhost-vsock-pci-probe.patch
+0004-vmapple-aes-fix-gcc-vla.patch
