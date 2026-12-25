@@ -1,0 +1,22 @@
+From: arm-mac-kvm contributors <dev@arm-mac-kvm.local>
+Subject: [PATCH 1/1] hw/vmapple/Kconfig: explicitly allow KVM accelerator alongside TCG/HVF
+SPDX-License-Identifier: GPL-2.0-only
+Upstream-Target: steelbrain/qemu-reims-vgpu @ 87675cca0fe8412549617413752bdc7743b39375
+
+Allow building `CONFIG_VMAPPLE` when Linux ARM64 KVM is selected even if TCG
+and HVF are disabled, matching `hw/vmapple/vmapple.c`'s `kvm_enabled()` support.
+
+---
+
+diff --git a/hw/vmapple/Kconfig b/hw/vmapple/Kconfig
+--- a/hw/vmapple/Kconfig
++++ b/hw/vmapple/Kconfig
+@@ -16,7 +16,7 @@ config VMAPPLE_VIRTIO_BLK
+ config VMAPPLE
+     bool
+     depends on AARCH64
+-    depends on TCG || HVF
++    depends on TCG || HVF || KVM
+     default y
+     imply PCI_DEVICES
+     select ARM_GICV3
