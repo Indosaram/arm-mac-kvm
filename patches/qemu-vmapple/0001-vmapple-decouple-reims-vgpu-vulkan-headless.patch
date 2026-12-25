@@ -16,6 +16,16 @@ All required Apple vmapple platform devices remain intact:
 
 ---
 
+diff --git a/configs/devices/aarch64-softmmu/default.mak b/configs/devices/aarch64-softmmu/default.mak
+index 1111111..2222222 100644
+--- a/configs/devices/aarch64-softmmu/default.mak
++++ b/configs/devices/aarch64-softmmu/default.mak
+@@ -9,4 +9,4 @@ include ../arm-softmmu/default.mak
+ # CONFIG_XLNX_VERSAL=n
+ # CONFIG_SBSA_REF=n
+ # CONFIG_NPCM8XX=n
+-CONFIG_VMAPPLE=n
++CONFIG_VMAPPLE=y
 diff --git a/hw/vmapple/Kconfig b/hw/vmapple/Kconfig
 index b8aa7d8..5eb3ff9 100644
 --- a/hw/vmapple/Kconfig
