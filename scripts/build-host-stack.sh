@@ -599,6 +599,13 @@ build_qemu() {
     printf 'ERROR: Built qemu-system-aarch64 binary not found\n' >&2
     exit 1
   fi
+
+  local machines
+  machines="$("${out_abs}/qemu/bin/qemu-system-aarch64" -machine help)"
+  if ! grep -qw vmapple <<< "$machines"; then
+    printf 'ERROR: Built qemu-system-aarch64 is missing the vmapple machine type\n' >&2
+    exit 1
+  fi
 }
 
 build_ambrosia() {
@@ -843,6 +850,7 @@ main() {
   esac
 
   write_build_receipt "$out_abs" "$COMPONENT"
+  rm -rf "$work_dir"
 }
 
 main "$@"
