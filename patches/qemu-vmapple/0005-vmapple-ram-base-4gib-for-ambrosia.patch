@@ -1,0 +1,31 @@
+From: arm-mac-kvm contributors <dev@arm-mac-kvm.local>
+Subject: [PATCH 5/5] hw/vmapple: map guest RAM at 4 GiB (0x100000000) for Ambrosia 0.1.5
+SPDX-License-Identifier: GPL-2.0-only
+Upstream-Target: steelbrain/qemu-reims-vgpu @ e9fa1f66f0d47c74b6766e1b8b87ad7c2a9394d5
+
+Ambrosia 0.1.5 expects guest RAM to begin at physical address `0x100000000`
+(4 GiB) and verifies a read/write probe there during early bring-up:
+
+    ambrosia: no RAM at 0x100000000: the config block gives RAM
+    0x100000000-0x140000000, but a word written there doesn't read back;
+    the machine must give RAM at 4 GiB
+
+Move `memmap[VMAPPLE_MEM].base` from `0x70000000ULL` to `0x100000000ULL` so
+KVM memslots, `bootinfo.loader_start`, and Ambrosia's RAM probe all align at
+4 GiB while remaining strictly above the PCIe MMIO window (`[0x50000000,
+0x6fff0000)`) and 16 KiB page-aligned.
+
+---
+
+diff --git a/hw/vmapple/vmapple.c b/hw/vmapple/vmapple.c
+--- a/hw/vmapple/vmapple.c
++++ b/hw/vmapple/vmapple.c
+@@ -117,7 +117,7 @@ static const MemMapEntry memmap[] = {
+     [VMAPPLE_PCIE_MMIO] =          { 0x50000000, 0x1fff0000 },
+ 
+     /* Actual RAM size depends on configuration */
+-    [VMAPPLE_MEM] =                { 0x70000000ULL, GiB},
++    [VMAPPLE_MEM] =                { 0x100000000ULL, GiB},
+ };
+ 
+ static const int irqmap[] = {
