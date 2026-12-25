@@ -12,4 +12,5 @@ name = "arm-mac-kvm"
 path = "src/main.rs"
 
 [dependencies]
+host-doctor = { path = "../host-doctor" }
 xlate = { path = "../xlate" }

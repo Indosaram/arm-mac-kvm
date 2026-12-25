@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Verified headless `qemu-system-aarch64 -M vmapple` argument builder.
+//!
+//! Enforces the headless server invariants for `arm-mac-kvm`:
+//! - Always passes `-display none`, `-serial file:<instance_dir>/console.log`,
+//!   and `-monitor unix:<instance_dir>/qmp.sock,server,nowait`.
+//! - Explicitly omits `-nographic` to avoid QEMU's `mon:stdio` conflict.
+//! - Wires required Apple `vmapple` devices (`vmapple-cfg`, `vmapple-aes`,
+//!   `vmapple-bdif`, and `vmapple-virtio-blk-pci` root/aux drives).
+//! - Restricts `virtio-net-pci` user-mode SSH port forwarding strictly to
+//!   loopback `127.0.0.1:<ssh_port>` (never `0.0.0.0`).
+//! - Emits `vhost-vsock-pci` only when `probe_vsock` is explicitly enabled.
+//! - Emits zero `reims-vgpu`, `mac-pvg`, or Vulkan flags.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+/// Default `qemu-system-aarch64` executable name resolved via `PATH`.
+pub const DEFAULT_QEMU_BIN: &str = "qemu-system-aarch64";
+
+/// Default `qemu-img` executable name resolved via `PATH`.
+pub const DEFAULT_QEMU_IMG_BIN: &str = "qemu-img";
+
+/// Required loopback IPv4 bind address for user-mode SSH forwarding.
+pub const LOOPBACK_IPV4: &str = "127.0.0.1";
+
+/// Default guest CID used when `--probe-vsock` is explicitly enabled.
+pub const DEFAULT_VSOCK_GUEST_CID: u32 = 3;
+
+/// QEMU virtualization accelerator mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accel {
+    /// Hardware-assisted ARM64 Linux KVM (`-accel kvm -cpu host`).
+    Kvm,
+    /// Software emulation fallback (`-accel tcg -cpu max`).
+    Tcg,
+}
+
+impl Accel {
+    /// Parses CLI `--accel` value (`kvm` | `tcg`).
+    ///
+    /// # Errors
+    /// Returns [`QemuArgError::InvalidAccel`] for unrecognized values.
+    pub fn from_cli_str(value: &str) -> Result<Self, QemuArgError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "kvm" => Ok(Self::Kvm),
+            "tcg" => Ok(Self::Tcg),
+            other => Err(QemuArgError::InvalidAccel(other.to_string())),
+        }
+    }
+
+    /// Returns canonical lowercase CLI/JSON identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kvm => "kvm",
+            Self::Tcg => "tcg",
+        }
+    }
+}
+
+impl fmt::Display for Accel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Validation errors returned by [`validate_qemu_config`] and [`build_qemu_args`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QemuArgError {
+    /// Unrecognized `--accel` mode.
+    InvalidAccel(String),
+    /// vCPU count must be non-zero.
+    InvalidCpus(u32),
+    /// Memory size in GiB must be non-zero.
+    InvalidMemoryGb(u32),
+    /// SSH host forwarding port must be non-zero.
+    InvalidSshPort(u16),
+    /// SSH host forwarding address must be strictly loopback (`127.0.0.1`).
+    NonLoopbackBind(String),
+    /// Invalid or unsafe `vhost-vsock-pci` guest CID (must be `>= 3`).
+    InvalidVsockCid(u32),
+    /// Empty or unsafe path (e.g. containing commas or control characters).
+    InvalidPath {
+        /// Configuration field name.
+        field: &'static str,
+        /// Validation failure reason.
+        reason: String,
+    },
+    /// Empty or unsafe instance name.
+    InvalidInstanceName(String),
+}
+
+impl fmt::Display for QemuArgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAccel(val) => {
+                write!(f, "invalid accelerator '{val}' (expected 'kvm' or 'tcg')")
+            }
+            Self::InvalidCpus(cpus) => {
+                write!(f, "invalid vCPU count {cpus} (must be >= 1)")
+            }
+            Self::InvalidMemoryGb(mem) => {
+                write!(f, "invalid memory size {mem} GiB (must be >= 1)")
+            }
+            Self::InvalidSshPort(port) => {
+                write!(f, "invalid SSH port {port} (must be 1..=65535)")
+            }
+            Self::NonLoopbackBind(host) => write!(
+                f,
+                "refusing non-loopback SSH bind address '{host}' (only '{LOOPBACK_IPV4}' is permitted)"
+            ),
+            Self::InvalidVsockCid(cid) => {
+                write!(f, "invalid vsock guest CID {cid} (must be >= 3)")
+            }
+            Self::InvalidPath { field, reason } => {
+                write!(f, "invalid QEMU path for '{field}': {reason}")
+            }
+            Self::InvalidInstanceName(name) => {
+                write!(f, "invalid QEMU instance name '{name}'")
+            }
+        }
+    }
+}
+
+impl std::error::Error for QemuArgError {}
+
+/// Complete launch specification for headless `qemu-system-aarch64 -M vmapple`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuLaunchConfig {
+    /// Safe VM instance name passed to `-name`.
+    pub instance_name: String,
+    /// Per-instance runtime directory holding `console.log` and `qmp.sock`.
+    pub instance_dir: PathBuf,
+    /// Ephemeral CoW `qcow2` overlay disk path.
+    pub root_disk_overlay: PathBuf,
+    /// Ephemeral CoW `aux.img` path wired to `vmapple-bdif` and aux `virtio-blk`.
+    pub aux_image: PathBuf,
+    /// Generated `ambrosia-config.toml` path wired to `vmapple-cfg`.
+    pub ambrosia_config: PathBuf,
+    /// Number of guest vCPUs (`-smp <cpus>`).
+    pub cpus: u32,
+    /// Guest RAM in GiB (`-m <mem_gb>G`).
+    pub mem_gb: u32,
+    /// Virtualization accelerator (`Kvm` or `Tcg`).
+    pub accel: Accel,
+    /// Host IPv4 address for SSH port forwarding (MUST be `127.0.0.1`).
+    pub ssh_bind_host: String,
+    /// Host TCP port forwarded to guest port `22`.
+    pub ssh_port: u16,
+    /// Optional canonical ECID string recorded in `vmapple-cfg`.
+    pub ecid: Option<String>,
+    /// When `true`, attaches optional `vhost-vsock-pci` device for diagnostics.
+    pub probe_vsock: bool,
+    /// Guest CID for `vhost-vsock-pci` when `probe_vsock` is `true` (default `3`).
+    pub vsock_guest_cid: u32,
+}
+
+impl QemuLaunchConfig {
+    /// Returns the per-instance PL011 serial log path (`<instance_dir>/console.log`).
+    #[must_use]
+    pub fn console_log_path(&self) -> PathBuf {
+        self.instance_dir.join("console.log")
+    }
+
+    /// Returns the per-instance monitor/QMP Unix socket path (`<instance_dir>/qmp.sock`).
+    #[must_use]
+    pub fn qmp_socket_path(&self) -> PathBuf {
+        self.instance_dir.join("qmp.sock")
+    }
+}
+
+/// Validates all headless QEMU launch parameters before constructing arguments.
+///
+/// # Errors
+/// Returns [`QemuArgError`] if any parameter is zero, non-loopback, empty, or
+/// contains characters that would corrupt QEMU option syntax.
+pub fn validate_qemu_config(cfg: &QemuLaunchConfig) -> Result<(), QemuArgError> {
+    if cfg.instance_name.trim().is_empty()
+        || cfg
+            .instance_name
+            .chars()
+            .any(|c| c == ',' || c.is_control() || c.is_whitespace())
+    {
+        return Err(QemuArgError::InvalidInstanceName(cfg.instance_name.clone()));
+    }
+
+    if cfg.cpus == 0 {
+        return Err(QemuArgError::InvalidCpus(0));
+    }
+
+    if cfg.mem_gb == 0 {
+        return Err(QemuArgError::InvalidMemoryGb(0));
+    }
+
+    if cfg.ssh_port == 0 {
+        return Err(QemuArgError::InvalidSshPort(0));
+    }
+
+    if cfg.ssh_bind_host != LOOPBACK_IPV4 {
+        return Err(QemuArgError::NonLoopbackBind(cfg.ssh_bind_host.clone()));
+    }
+
+    if cfg.probe_vsock && cfg.vsock_guest_cid < 3 {
+        return Err(QemuArgError::InvalidVsockCid(cfg.vsock_guest_cid));
+    }
+
+    validate_qemu_path("instance_dir", &cfg.instance_dir)?;
+    validate_qemu_path("root_disk_overlay", &cfg.root_disk_overlay)?;
+    validate_qemu_path("aux_image", &cfg.aux_image)?;
+    validate_qemu_path("ambrosia_config", &cfg.ambrosia_config)?;
+
+    Ok(())
+}
+
+fn validate_qemu_path(field: &'static str, path: &Path) -> Result<String, QemuArgError> {
+    let text = path.to_str().ok_or_else(|| QemuArgError::InvalidPath {
+        field,
+        reason: "path is not valid UTF-8".to_string(),
+    })?;
+
+    if text.trim().is_empty() {
+        return Err(QemuArgError::InvalidPath {
+            field,
+            reason: "path must not be empty".to_string(),
+        });
+    }
+
+    if text.contains(',') || text.contains('\n') || text.contains('\r') || text.contains('\0') {
+        return Err(QemuArgError::InvalidPath {
+            field,
+            reason: format!("path '{text}' contains forbidden delimiter or control character"),
+        });
+    }
+
+    Ok(text.to_string())
+}
+
+/// Builds verified headless `qemu-system-aarch64` arguments for `-M vmapple`.
+///
+/// Guarantees:
+/// - `-display none`, `-serial file:<instance_dir>/console.log`, and
+///   `-monitor unix:<instance_dir>/qmp.sock,server,nowait`.
+/// - Explicitly omits `-nographic` to prevent `mon:stdio` conflict.
+/// - Wires `vmapple-cfg`, `vmapple-aes`, `vmapple-bdif`, and Apple
+///   `vmapple-virtio-blk-pci` root/aux devices.
+/// - Restricts `virtio-net-pci` `hostfwd` strictly to `127.0.0.1:<port>-:22`.
+/// - Emits `vhost-vsock-pci` only when `cfg.probe_vsock` is `true`.
+/// - Emits zero `reims-vgpu`, `mac-pvg`, or Vulkan flags.
+///
+/// # Errors
+/// Returns [`QemuArgError`] if [`validate_qemu_config`] fails.
+pub fn build_qemu_args(cfg: &QemuLaunchConfig) -> Result<Vec<String>, QemuArgError> {
+    validate_qemu_config(cfg)?;
+
+    let console_log = validate_qemu_path("console_log", &cfg.console_log_path())?;
+    let qmp_sock = validate_qemu_path("qmp_socket", &cfg.qmp_socket_path())?;
+    let root_overlay = validate_qemu_path("root_disk_overlay", &cfg.root_disk_overlay)?;
+    let aux_image = validate_qemu_path("aux_image", &cfg.aux_image)?;
+    let ambrosia_cfg = validate_qemu_path("ambrosia_config", &cfg.ambrosia_config)?;
+
+    let mut args = Vec::with_capacity(32);
+
+    // Instance identity and Apple vmapple machine type.
+    args.push("-name".to_string());
+    args.push(cfg.instance_name.clone());
+
+    args.push("-M".to_string());
+    args.push("vmapple".to_string());
+
+    // Accelerator and CPU model.
+    match cfg.accel {
+        Accel::Kvm => {
+            args.push("-accel".to_string());
+            args.push("kvm".to_string());
+            args.push("-cpu".to_string());
+            args.push("host".to_string());
+        }
+        Accel::Tcg => {
+            args.push("-accel".to_string());
+            args.push("tcg".to_string());
+            args.push("-cpu".to_string());
+            args.push("max".to_string());
+        }
+    }
+
+    // Compute and memory sizing.
+    args.push("-smp".to_string());
+    args.push(cfg.cpus.to_string());
+
+    args.push("-m".to_string());
+    args.push(format!("{}G", cfg.mem_gb));
+
+    // Strictly headless display + file-backed PL011 serial + Unix monitor socket.
+    // Intentionally omits `-nographic` to avoid QEMU's `mon:stdio` conflict.
+    args.push("-display".to_string());
+    args.push("none".to_string());
+
+    args.push("-serial".to_string());
+    args.push(format!("file:{console_log}"));
+
+    args.push("-monitor".to_string());
+    args.push(format!("unix:{qmp_sock},server,nowait"));
+
+    // Required Apple vmapple platform devices (zero GPU / zero Vulkan).
+    let mut cfg_dev = format!("vmapple-cfg,serial=arm-mac-kvm,ambrosia-config={ambrosia_cfg}");
+    if let Some(ecid) = cfg
+        .ecid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(','))
+    {
+        cfg_dev.push_str(&format!(",ecid={ecid}"));
+    }
+    args.push("-device".to_string());
+    args.push(cfg_dev);
+
+    args.push("-device".to_string());
+    args.push("vmapple-aes".to_string());
+
+    // Auxiliary storage wired to both vmapple-bdif and Apple virtio-blk aux variant.
+    args.push("-drive".to_string());
+    args.push(format!("file={aux_image},if=none,id=aux,format=raw"));
+
+    args.push("-device".to_string());
+    args.push("vmapple-bdif,drive=aux".to_string());
+
+    // Ephemeral CoW qcow2 root disk overlay.
+    args.push("-drive".to_string());
+    args.push(format!("file={root_overlay},if=none,id=root,format=qcow2"));
+
+    args.push("-device".to_string());
+    args.push("vmapple-virtio-blk-pci,drive=root,variant=root".to_string());
+
+    args.push("-device".to_string());
+    args.push("vmapple-virtio-blk-pci,drive=aux,variant=aux".to_string());
+
+    // Loopback-only user-mode networking for SSH control plane.
+    args.push("-netdev".to_string());
+    args.push(format!(
+        "user,id=net0,hostfwd=tcp:{LOOPBACK_IPV4}:{}-:22",
+        cfg.ssh_port
+    ));
+
+    args.push("-device".to_string());
+    args.push("virtio-net-pci,netdev=net0".to_string());
+
+    // Optional vsock diagnostic probe device.
+    if cfg.probe_vsock {
+        args.push("-device".to_string());
+        args.push(format!("vhost-vsock-pci,guest-cid={}", cfg.vsock_guest_cid));
+    }
+
+    Ok(args)
+}
