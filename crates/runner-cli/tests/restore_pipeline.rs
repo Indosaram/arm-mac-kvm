@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use runner_cli::import::{DiskFormat, HostXlatePolicy, validate_ecid};
 use runner_cli::restore::{RestoreError, RestoreRequest, XlateMode, restore_ipsw};
+use xlate::dyld::VM_PROT_READ;
 use xlate::macho::{
     CPU_SUBTYPE_ARM64E, CPU_TYPE_ARM64, LC_SEGMENT_64, MH_MAGIC_64, S_ATTR_PURE_INSTRUCTIONS,
     S_ATTR_SOME_INSTRUCTIONS,
 };
-use xlate::dyld::VM_PROT_READ;
 use xlate::{DYLD_MAGIC_ARM64E, VM_PROT_EXECUTE};
 
 /// Valid synthetic OpenSSH `ssh-ed25519` public key (not a real user key).
@@ -425,7 +425,10 @@ PY
     assert!(transcript.raw_log.contains(TEST_ED25519_PUBKEY));
 
     // 7. Verify read-only (0444) base image artifacts and deterministic metadata.json.
-    assert_eq!(res.image_dir, state_dir.join("images/macos-27.2.1-restored"));
+    assert_eq!(
+        res.image_dir,
+        state_dir.join("images/macos-27.2.1-restored")
+    );
     assert_eq!(res.metadata.image_name, "macos-27.2.1-restored");
     assert_eq!(res.metadata.build_id, "27B101");
     assert_eq!(res.metadata.product_version, "27.2.1");
@@ -551,9 +554,7 @@ exit 1
     // Assert staging directory is completely cleaned up by RAII drop guard.
     let staging_dir = state_dir.join(".staging");
     if staging_dir.exists() {
-        let entries: Vec<_> = fs::read_dir(&staging_dir)
-            .expect("read .staging")
-            .collect();
+        let entries: Vec<_> = fs::read_dir(&staging_dir).expect("read .staging").collect();
         assert!(
             entries.is_empty(),
             "staging workspace must be completely removed on rollback"

@@ -441,7 +441,8 @@ struct ZipEntry {
 
 /// Validates ZIP magic (`PK\x03\x04`) and parses all entries in an IPSW archive.
 fn inspect_ipsw_zip(ipsw_path: &Path) -> Result<Vec<ZipEntry>, RestoreError> {
-    let meta = fs::metadata(ipsw_path).map_err(|_| RestoreError::MissingIpsw(ipsw_path.to_path_buf()))?;
+    let meta =
+        fs::metadata(ipsw_path).map_err(|_| RestoreError::MissingIpsw(ipsw_path.to_path_buf()))?;
     if !meta.is_file() {
         return Err(RestoreError::MissingIpsw(ipsw_path.to_path_buf()));
     }
@@ -459,17 +460,15 @@ fn inspect_ipsw_zip(ipsw_path: &Path) -> Result<Vec<ZipEntry>, RestoreError> {
     })?;
 
     let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).map_err(|source| RestoreError::Io {
-        context: format!("read IPSW magic '{}'", ipsw_path.display()),
-        source,
-    })?;
+    file.read_exact(&mut magic)
+        .map_err(|source| RestoreError::Io {
+            context: format!("read IPSW magic '{}'", ipsw_path.display()),
+            source,
+        })?;
     if magic != ZIP_LOCAL_HEADER_SIG {
         return Err(RestoreError::InvalidIpsw {
             path: ipsw_path.to_path_buf(),
-            reason: format!(
-                "invalid ZIP magic {:02x?}: expected PK\\x03\\x04",
-                magic
-            ),
+            reason: format!("invalid ZIP magic {:02x?}: expected PK\\x03\\x04", magic),
         });
     }
 
@@ -482,10 +481,11 @@ fn inspect_ipsw_zip(ipsw_path: &Path) -> Result<Vec<ZipEntry>, RestoreError> {
             source,
         })?;
     let mut tail = vec![0u8; tail_len];
-    file.read_exact(&mut tail).map_err(|source| RestoreError::Io {
-        context: format!("read IPSW tail '{}'", ipsw_path.display()),
-        source,
-    })?;
+    file.read_exact(&mut tail)
+        .map_err(|source| RestoreError::Io {
+            context: format!("read IPSW tail '{}'", ipsw_path.display()),
+            source,
+        })?;
 
     let eocd_pos = find_eocd(&tail).ok_or_else(|| RestoreError::InvalidIpsw {
         path: ipsw_path.to_path_buf(),
@@ -616,10 +616,11 @@ fn read_zip_entry_bytes(ipsw_path: &Path, entry: &ZipEntry) -> Result<Vec<u8>, R
                 source,
             })?;
         let mut lfh = [0u8; 30];
-        file.read_exact(&mut lfh).map_err(|source| RestoreError::Io {
-            context: format!("read local header for '{}'", entry.name),
-            source,
-        })?;
+        file.read_exact(&mut lfh)
+            .map_err(|source| RestoreError::Io {
+                context: format!("read local header for '{}'", entry.name),
+                source,
+            })?;
         if lfh[0..4] != ZIP_LOCAL_HEADER_SIG {
             return Err(RestoreError::InvalidIpsw {
                 path: ipsw_path.to_path_buf(),
@@ -640,17 +641,19 @@ fn read_zip_entry_bytes(ipsw_path: &Path, entry: &ZipEntry) -> Result<Vec<u8>, R
                 context: format!("seek data for '{}'", entry.name),
                 source,
             })?;
-        let size = usize::try_from(entry.uncompressed_size.max(entry.compressed_size)).map_err(
-            |_| RestoreError::InvalidIpsw {
-                path: ipsw_path.to_path_buf(),
-                reason: format!("ZIP entry '{}' too large for memory", entry.name),
-            },
-        )?;
+        let size =
+            usize::try_from(entry.uncompressed_size.max(entry.compressed_size)).map_err(|_| {
+                RestoreError::InvalidIpsw {
+                    path: ipsw_path.to_path_buf(),
+                    reason: format!("ZIP entry '{}' too large for memory", entry.name),
+                }
+            })?;
         let mut buf = vec![0u8; size];
-        file.read_exact(&mut buf).map_err(|source| RestoreError::Io {
-            context: format!("read stored ZIP entry '{}'", entry.name),
-            source,
-        })?;
+        file.read_exact(&mut buf)
+            .map_err(|source| RestoreError::Io {
+                context: format!("read stored ZIP entry '{}'", entry.name),
+                source,
+            })?;
         return Ok(buf);
     }
 
@@ -777,11 +780,7 @@ fn fallback_entropy_u64() -> u64 {
 /// Builds a deterministic synthetic `aux.img` NVRAM defaults blob (`4096` bytes)
 /// using a non-Apple `AMKVAUX1` header.
 #[must_use]
-pub fn generate_synthetic_aux_image(
-    ecid: &str,
-    build_id: &str,
-    product_version: &str,
-) -> Vec<u8> {
+pub fn generate_synthetic_aux_image(ecid: &str, build_id: &str, product_version: &str) -> Vec<u8> {
     let mut buf = vec![0u8; SYNTHETIC_AUX_SIZE];
     buf[0..8].copy_from_slice(SYNTHETIC_AUX_MAGIC);
     let header_text = format!(
